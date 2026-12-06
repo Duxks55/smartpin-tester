@@ -1,38 +1,57 @@
-import tkinter as tk
-from tkinter import ttk, messagebox
-import subprocess
-import threading
-import os
-import time
-import sys
-import json
-import socket
-import traceback
-import re
-import io
-from datetime import datetime
-from PIL import Image, ImageTk
+"""
+================================================================================
+PROJECT: SmartPin Studio OS (Automated Electronic Component & Optical Tester)
+================================================================================
+AI ASSISTANCE DISCLAIMER:
+Portions of this codebase—including the Tkinter UI layout, asynchronous boot
+sequence, HTTP web command center, unified Picamera2 camera manager, and Google
+Gemini Vision API integration—were developed with the assistance of AI coding
+tools. All hardware pin mappings, multiplexer switching logic, and ADC thresholds
+were verified against the target Raspberry Pi 4 hardware schematic.
+================================================================================
+"""
 
 # ==============================================================================
-# DESIGN SYSTEM PALETTE
+# 1. STANDARD LIBRARY & GUI IMPORTS
 # ==============================================================================
-BG_DARK = "#090d16"
-SURFACE = "#111827"
-SURFACE_ALT = "#1e293b"
-SURFACE_BORDER = "#1f2937"
-TEXT_MAIN = "#f8fafc"
-TEXT_MUTED = "#94a3b8"
-CYAN_ACCENT = "#06b6d4"
-BLUE_ACCENT = "#3b82f6"
-EMERALD = "#10b981"
-ROSE = "#f43f5e"
-AMBER = "#f59e0b"
+import tkinter as tk                     # Core GUI toolkit for the 7-inch touchscreen
+from tkinter import ttk, messagebox      # Styled widgets and pop-up alert dialogs
+import subprocess                        # Runs Linux shell commands (e.g., i2cdetect, git, nmcli)
+import threading                         # Runs slow tasks (AI, ADC sweeps, Wi-Fi) in background threads
+import os                                # File path handling and environment variables
+import time                              # Delays (sleep) and timestamps for animations/gestures
+import sys                               # System-level error hooks and process restarting
+import json                              # Parsing and formatting structured data for the AI and web server
+import socket                            # Detecting the Raspberry Pi's local IP address and hostname
+import traceback                         # Printing detailed error stack traces for debugging
+import re                                # Regular expressions for extracting pin numbers and hFE values
+import io                                # In-memory byte streams for converting camera frames into JPEG images
+from datetime import datetime            # Human-readable timestamps for diagnostic test logs
+from PIL import Image, ImageTk           # Pillow library for resizing images and displaying them inside Tkinter
 
-# Global module flags (populated asynchronously during splash screen)
-HARDWARE_AVAILABLE = False
-CV_AVAILABLE = False
-PICAM2_AVAILABLE = False
+# ==============================================================================
+# 2. DESIGN SYSTEM COLOR PALETTE (Dark-Mode Studio Theme)
+# ==============================================================================
+BG_DARK = "#090d16"          # Deep navy-black main window background
+SURFACE = "#111827"          # Card and header background
+SURFACE_ALT = "#1e293b"      # Secondary button and inner card background
+SURFACE_BORDER = "#1f2937"   # Subtle border outline around cards
+TEXT_MAIN = "#f8fafc"        # Primary high-contrast white text
+TEXT_MUTED = "#94a3b8"       # Secondary gray text for labels and descriptions
+CYAN_ACCENT = "#06b6d4"      # Highlight color for Optical Vision AI and active indicators
+BLUE_ACCENT = "#3b82f6"      # Highlight color for Transistor Checker and primary actions
+EMERALD = "#10b981"          # Green status color for PASSED tests and active connections
+ROSE = "#f43f5e"             # Red status color for ERRORS, faults, and OFF states
+AMBER = "#f59e0b"            # Yellow/orange status color for STANDBY, BUSY, and warnings
 
+# ==============================================================================
+# 3. GLOBAL HARDWARE & LIBRARY AVAILABILITY FLAGS
+# ==============================================================================
+HARDWARE_AVAILABLE = False   # True when RPi.GPIO, board, busio, and ADS1115 load cleanly
+CV_AVAILABLE = False         # True when OpenCV, NumPy, and Tesseract OCR load cleanly
+PICAM2_AVAILABLE = False     # True when Picamera2 (Raspberry Pi Camera Module 3) is installed
+
+# Lazy-loaded hardware and computer vision library handles
 board = None
 busio = None
 GPIO = None
@@ -46,7 +65,10 @@ Picamera2 = None
 
 
 def load_gemini_api_key():
-    """Loads GEMINI_API_KEY from environment or common key files on the Pi."""
+    """
+    Finds and loads the Google Gemini API key so the Optical Vision AI can identify parts.
+    Checks environment variables first, then searches common configuration files on the Pi.
+    """
     env_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if env_key:
         return env_key
@@ -85,8 +107,11 @@ def load_gemini_api_key():
     return ""
 
 
+# ==============================================================================
+# 4. BOOT SPLASH SCREEN (Instant Visual Feedback at Startup)
+# ==============================================================================
 class BootSplashScreen(tk.Frame):
-    """Instant lightweight splash screen rendered <200ms after Python starts."""
+    """Lightweight splash screen rendered <200ms after Python starts."""
     def __init__(self, parent):
         super().__init__(parent, bg=BG_DARK)
         
@@ -110,17 +135,25 @@ class BootSplashScreen(tk.Frame):
         self.status_lbl.pack()
 
     def set_progress(self, percent, message):
+        """Updates the splash progress bar width and status subtitle."""
         fill_px = int((max(0, min(100, percent)) / 100.0) * self.bar_width)
         self.progress_canvas.coords(self.fill_rect, 0, 0, fill_px, self.bar_height)
         self.status_lbl.config(text=message)
 
 
+# ==============================================================================
+# 5. MAIN APPLICATION CONTROLLER (Hardware, Unified Camera & Web Server)
+# ==============================================================================
 class SmartPinMasterApp(tk.Tk):
+    """
+    Main application controller managing view switching, hardware buses (GPIO/I2C),
+    a unified single-instance Picamera2 manager, and the embedded HTTP web portal.
+    """
     def __init__(self):
         super().__init__()
         
         self.title("SmartPin Suite OS")
-        self.geometry("800x480")
+        self.geometry("800x480")  # Native resolution of 7-inch Raspberry Pi touchscreen
         self.configure(bg=BG_DARK)
         
         self.test_logs = []
@@ -128,8 +161,13 @@ class SmartPinMasterApp(tk.Tk):
         self.gpio_states = {21: False, 25: False}
         self.last_vision_data = None
         self.last_transistor_result = None
-        self.shared_cam = None
-        self.camera_lock = threading.Lock()
+        
+        # Unified single-instance camera state (shared cleanly between UI and Web Portal)
+        self.cam = None
+        self.cam_active = False
+        self.cam_error = None
+        self.latest_frame = None
+        self.frame_lock = threading.Lock()
         
         load_gemini_api_key()
         
@@ -153,6 +191,7 @@ class SmartPinMasterApp(tk.Tk):
         self.after(0, lambda: self.splash.set_progress(pct, msg))
 
     def _async_boot_sequence(self):
+        """Loads I2C/GPIO drivers, OpenCV, and Picamera2 off the main GUI thread."""
         global HARDWARE_AVAILABLE, CV_AVAILABLE, PICAM2_AVAILABLE
         global board, busio, GPIO, ADS, AnalogIn, cv2, pytesseract, YOLO, np, Picamera2
 
@@ -188,18 +227,20 @@ class SmartPinMasterApp(tk.Tk):
             print(f"CV note: {e}")
             CV_AVAILABLE = False
 
-        self._update_splash(65, "Initializing IMX708 Camera Module 3 driver...")
+        self._update_splash(65, "Checking IMX708 Camera Module 3 driver...")
         try:
             from picamera2 import Picamera2 as _Picamera2
             Picamera2 = _Picamera2
             PICAM2_AVAILABLE = True
-        except Exception:
+        except Exception as e:
+            print(f"Picamera2 import note: {e}")
             PICAM2_AVAILABLE = False
 
         self._update_splash(85, "Building SmartPin Studio workspaces...")
         self.after(0, self._finalize_gui_startup)
 
     def _finalize_gui_startup(self):
+        """Instantiates all UI frames, starts the port 5000 web server, and closes splash."""
         for F in (MainDashboard, TransistorCheckerView, 
                   LedBlinkerManagerView, VisionAnalyzerView, SettingsView, WifiManagerView):
             frame_name = F.__name__
@@ -214,6 +255,85 @@ class SmartPinMasterApp(tk.Tk):
     def _finish_splash(self):
         self.show_frame("MainDashboard")
         self.splash.destroy()
+
+    # --------------------------------------------------------------------------
+    # UNIFIED SINGLE-INSTANCE CAMERA MANAGER (Main-Loop Safe)
+    # --------------------------------------------------------------------------
+    def ensure_camera_started(self):
+        """
+        Initializes the IMX708 Camera Module 3 ONCE on the main Tkinter thread.
+        Keeping a single active Picamera2 object prevents libcamera pipeline
+        locks (`Pipeline handler in use by another process`) and background-thread
+        hangs when switching screens or serving browser snapshots.
+        """
+        if self.cam_active and self.cam is not None:
+            return True, None
+
+        try:
+            if Picamera2 is None:
+                from picamera2 import Picamera2 as _Picam
+            else:
+                _Picam = Picamera2
+
+            cam = _Picam()
+            config = cam.create_preview_configuration(main={"size": (1280, 720), "format": "RGB888"})
+            cam.configure(config)
+            cam.start()
+            try:
+                # Enable continuous macro autofocus (AfMode=2, AfRange=2) on Camera Module 3
+                cam.set_controls({"AfMode": 2, "AfRange": 2, "Sharpness": 1.5})
+            except Exception:
+                pass
+
+            self.cam = cam
+            self.cam_active = True
+            self.cam_error = None
+            return True, None
+        except Exception as e:
+            self.cam_active = False
+            self.cam_error = str(e)
+            print(f"Camera start error: {e}")
+            return False, self.cam_error
+
+    def grab_camera_frame(self):
+        """
+        Captures a fresh RGB888 frame from the unified camera instance.
+        If called from an HTTP worker thread when the camera hasn't been opened yet,
+        schedules initialization onto the main Tkinter thread and waits briefly.
+        """
+        if not self.cam_active or self.cam is None:
+            if threading.current_thread() is threading.main_thread():
+                ok, err = self.ensure_camera_started()
+                if not ok:
+                    return None, err
+            else:
+                done_evt = threading.Event()
+                self.after(0, lambda: (self.ensure_camera_started(), done_evt.set()))
+                done_evt.wait(timeout=5.0)
+                if not self.cam_active or self.cam is None:
+                    return None, self.cam_error or "Camera initialization timed out"
+
+        with self.frame_lock:
+            try:
+                frame = self.cam.capture_array()
+                self.latest_frame = frame
+                return frame, None
+            except Exception as e:
+                self.cam_error = str(e)
+                return None, self.cam_error
+
+    def set_camera_controls(self, controls_dict):
+        """Applies VCM focus/sharpness controls to the active camera."""
+        if not self.cam_active or self.cam is None:
+            ok, _ = self.ensure_camera_started()
+            if not ok:
+                return False
+        try:
+            self.cam.set_controls(controls_dict)
+            return True
+        except Exception as e:
+            print(f"Camera control error: {e}")
+            return False
 
     def install_global_error_hooks(self):
         def tk_error_handler(exc, val, tb):
@@ -235,6 +355,7 @@ class SmartPinMasterApp(tk.Tk):
         messagebox.showerror(title, message)
 
     def setup_led_gpio(self):
+        """Configures general-purpose test LED outputs on BCM GPIO 21 and 25."""
         self.led_pins = [21, 25]
         if HARDWARE_AVAILABLE:
             try:
@@ -248,7 +369,7 @@ class SmartPinMasterApp(tk.Tk):
                 print(f"LED GPIO Setup Error: {e}")
 
     def setup_status_rgb(self):
-        """Initializes Common Anode RGB status indicator (R=10, G=16, B=12)."""
+        """Initializes Common Anode (CA) RGB status indicator (R=10, G=16, B=12)."""
         self.rgb_pins = {"r": 10, "g": 16, "b": 12}
         self.rgb_anim_id = None
         if HARDWARE_AVAILABLE:
@@ -257,12 +378,13 @@ class SmartPinMasterApp(tk.Tk):
                 GPIO.setwarnings(False)
                 for pin in self.rgb_pins.values():
                     GPIO.setup(pin, GPIO.OUT)
-                    GPIO.output(pin, GPIO.HIGH)
+                    GPIO.output(pin, GPIO.HIGH)  # Common Anode: HIGH = OFF
             except Exception as e:
                 print(f"RGB Setup Error: {e}")
         self.set_status_led("idle")
 
     def _write_rgb(self, r, g, b):
+        """Writes active-low logic levels to the Common Anode RGB LED."""
         if HARDWARE_AVAILABLE and GPIO:
             try:
                 GPIO.output(self.rgb_pins["r"], GPIO.LOW if r else GPIO.HIGH)
@@ -392,14 +514,19 @@ class SmartPinMasterApp(tk.Tk):
             "memory": mem_pct,
             "uptime": uptime_str,
             "hardware_ready": HARDWARE_AVAILABLE,
-            "camera_ready": PICAM2_AVAILABLE,
+            "camera_ready": self.cam_active or PICAM2_AVAILABLE,
             "api_key_ready": bool(load_gemini_api_key()),
             "gpio": {str(k): v for k, v in self.gpio_states.items()}
         }
 
     def run_hardware_transistor_test(self):
-        mux1_pins = [4, 5, 6]  # Low-side GND Cathode sink
-        mux2_pins = [7, 8, 9]  # High-side 3.3V Anode source
+        """
+        Sweeps all 6 pin permutations across two CD74HC4051E analog multiplexers
+        and measures PN junction voltage drops via the ADS1115 16-bit ADC to
+        classify NPN vs. PNP BJTs and identify Base, Collector, and Emitter pins.
+        """
+        mux1_pins = [4, 5, 6]  # Low-side GND Cathode sink selector (S0, S1, S2)
+        mux2_pins = [7, 8, 9]  # High-side 3.3V Anode source selector (S0, S1, S2)
         
         if HARDWARE_AVAILABLE:
             try:
@@ -419,8 +546,8 @@ class SmartPinMasterApp(tk.Tk):
 
                 def get_voltage(anode_pin, cathode_pin):
                     try:
-                        set_mux(mux2_pins, anode_pin)    # High-side 3.3V source
-                        set_mux(mux1_pins, cathode_pin)  # Low-side GND sink
+                        set_mux(mux2_pins, anode_pin)
+                        set_mux(mux1_pins, cathode_pin)
                         time.sleep(0.03)
                         return chan.voltage
                     except OSError:
@@ -515,59 +642,15 @@ class SmartPinMasterApp(tk.Tk):
             self.last_transistor_result = res
             return res
 
-    def release_shared_camera(self):
-        if self.shared_cam is not None:
-            try:
-                self.shared_cam.stop()
-                self.shared_cam.close()
-            except Exception:
-                pass
-            self.shared_cam = None
-
-    def capture_or_grab_frame(self):
-        """Thread-safe single-instance frame grabber shared by UI and Web Portal."""
-        vision_view = self.frames.get("VisionAnalyzerView")
-        if vision_view and vision_view.camera_ready and vision_view.current_frame is not None:
-            return vision_view.current_frame.copy(), None
-
-        with self.camera_lock:
-            if vision_view and vision_view.camera_ready and vision_view.current_frame is not None:
-                return vision_view.current_frame.copy(), None
-            try:
-                if self.shared_cam is None:
-                    from picamera2 import Picamera2 as _Picam
-                    cam = None
-                    for attempt in range(2):
-                        try:
-                            cam = _Picam()
-                            break
-                        except Exception:
-                            if attempt == 1:
-                                raise
-                            time.sleep(0.4)
-                    config = cam.create_preview_configuration(main={"size": (1280, 720), "format": "RGB888"})
-                    cam.configure(config)
-                    cam.start()
-                    time.sleep(0.25)
-                    try:
-                        cam.set_controls({"AfMode": 2, "AfRange": 2, "Sharpness": 1.5})
-                    except Exception:
-                        pass
-                    self.shared_cam = cam
-                frame = self.shared_cam.capture_array()
-                return frame, None
-            except Exception as e:
-                self.release_shared_camera()
-                return None, str(e)
-
     def run_remote_vision_analysis(self):
-        frame_rgb, cam_err = self.capture_or_grab_frame()
+        """Executes Gemini AI optical recognition triggered from the web portal."""
+        frame_rgb, cam_err = self.grab_camera_frame()
         if frame_rgb is None:
             return {"identified": False, "error": f"Camera unavailable: {cam_err}"}
 
         vision_view = self.frames.get("VisionAnalyzerView")
         if vision_view:
-            data, err = vision_view._query_ai_vision_structured(frame_rgb)
+            data, err = vision_view._query_ai_vision_structured(frame_rgb.copy())
             if data:
                 self.last_vision_data = data
                 if data.get("identified"):
@@ -577,6 +660,7 @@ class SmartPinMasterApp(tk.Tk):
         return {"identified": False, "error": "Vision pipeline not initialized"}
 
     def start_iot_server(self):
+        """Launches a multi-threaded HTTP telemetry & control server on port 5000."""
         app_instance = self
         try:
             from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -616,7 +700,7 @@ class SmartPinMasterApp(tk.Tk):
                         self._send_json(app_instance.test_logs)
 
                     elif path == '/api/snapshot':
-                        frame_rgb, err = app_instance.capture_or_grab_frame()
+                        frame_rgb, err = app_instance.grab_camera_frame()
                         if frame_rgb is None:
                             self._send_json({"error": err or "No frame"}, status=503)
                             return
@@ -696,7 +780,7 @@ class SmartPinMasterApp(tk.Tk):
 
 
 # ==============================================================================
-# ADVANCED WEB TELEMETRY & COMMAND CENTER UI (PORT 5000)
+# 6. WEB TELEMETRY & COMMAND CENTER HTML/JS SPA (SERVED ON PORT 5000)
 # ==============================================================================
 WEB_COMMAND_CENTER_HTML = """<!DOCTYPE html>
 <html lang="en">
@@ -1238,9 +1322,10 @@ syncStatus();
 
 
 # ==============================================================================
-# MAIN MODERN DASHBOARD VIEW
+# 7. MAIN MODERN DASHBOARD VIEW (7-INCH TOUCHSCREEN HOME LAUNCHER)
 # ==============================================================================
 class MainDashboard(tk.Frame):
+    """Touch-scrollable 2-column card launcher for all SmartPin hardware and AI tools."""
     def __init__(self, parent, controller):
         super().__init__(parent, bg=BG_DARK)
         self.controller = controller
@@ -1304,7 +1389,7 @@ class MainDashboard(tk.Frame):
             self.smooth_momentum_glide()
 
         modules = [
-            ("Optical Vision AI", "IMX708 Macro 1080p deep inspection", CYAN_ACCENT, "AI VISION", lambda: controller.show_frame("VisionAnalyzerView")),
+            ("Optical Vision AI", "IMX708 Macro 720p deep inspection", CYAN_ACCENT, "AI VISION", lambda: controller.show_frame("VisionAnalyzerView")),
             ("Transistor Checker", "Tri-channel BJT & MOSFET analysis", BLUE_ACCENT, "ANALOG", lambda: controller.show_frame("TransistorCheckerView")),
             ("GPIO Signal Hub", "Dual-line LED test (Pins 21 & 25)", ROSE, "DIGITAL", lambda: controller.show_frame("LedBlinkerManagerView")),
             ("Telemetry Portal", "Local browser web server interface", AMBER, "HTTP 5000", lambda: self.open_link("http://localhost:5000")),
@@ -1386,17 +1471,19 @@ class MainDashboard(tk.Frame):
 
 
 # ==============================================================================
-# CARD-BASED OPTICAL COMPONENT IDENTIFIER + EMBEDDED DATASHEET
+# 8. OPTICAL COMPONENT IDENTIFIER + EMBEDDED DATASHEET VIEW
 # ==============================================================================
 class VisionAnalyzerView(tk.Frame):
+    """
+    Live IMX708 Camera Module 3 macro inspection view. Uses the controller's
+    unified single-instance Picamera2 stream to avoid hardware locks.
+    """
     def __init__(self, parent, controller):
         super().__init__(parent, bg=BG_DARK)
         self.controller = controller
         
-        self.picam2 = None
         self.model = None
         self.is_streaming = False
-        self.camera_ready = False
         self.current_frame = None
         self.loop_id = None
         self.last_structured_data = None
@@ -1420,6 +1507,7 @@ class VisionAnalyzerView(tk.Frame):
         content.grid_columnconfigure(1, weight=1, uniform="half")
         content.grid_rowconfigure(0, weight=1)
         
+        # LEFT PANEL: Live Camera Sensor Feed
         cam_card = tk.Frame(content, bg=SURFACE, highlightbackground=SURFACE_BORDER, highlightthickness=1)
         cam_card.grid(row=0, column=0, sticky="nsew", padx=4, pady=2)
         
@@ -1432,6 +1520,7 @@ class VisionAnalyzerView(tk.Frame):
         self.video_label = tk.Label(cam_card, text="Connecting Camera Module 3...", bg="#060911", fg=TEXT_MUTED, font=("Helvetica", 10))
         self.video_label.pack(fill="both", expand=True, padx=6, pady=(2, 6))
         
+        # RIGHT PANEL: AI Results Cards + Bottom Action Buttons
         panel_card = tk.Frame(content, bg=SURFACE, highlightbackground=SURFACE_BORDER, highlightthickness=1)
         panel_card.grid(row=0, column=1, sticky="nsew", padx=4, pady=2)
         
@@ -1491,7 +1580,7 @@ class VisionAnalyzerView(tk.Frame):
         def bind_recursive(w):
             if isinstance(w, tk.Button): return
             w.bind("<ButtonPress-1>", on_press)
-            w.bind("<B1-Motion>", on_drag)
+            w.bind("<B1-Motion>", drag)
             w.bind("<ButtonRelease-1>", on_release)
             for c in w.winfo_children():
                 bind_recursive(c)
@@ -1671,114 +1760,75 @@ class VisionAnalyzerView(tk.Frame):
 
     def on_show(self):
         self.is_streaming = True
-        self.camera_ready = False
         self.feed_status.config(text="● CONNECTING...", fg=AMBER)
         self.video_label.config(image="", text="Starting Camera Module 3...")
         self._render_placeholder_cards()
         
-        threading.Thread(target=self._start_camera_hardware, daemon=True).start()
+        # Initialize unified camera on the main Tkinter loop so libcamera never deadlocks
+        self.after(60, self._init_and_start_preview)
         if self.model is None and CV_AVAILABLE:
             threading.Thread(target=self._load_yolo_model, daemon=True).start()
 
     def on_hide(self):
+        # Pause the UI frame rendering loop while leaving the unified camera ready
         self.is_streaming = False
-        self.camera_ready = False
         if self.loop_id:
             self.after_cancel(self.loop_id)
             self.loop_id = None
-        if self.picam2:
-            try:
-                self.picam2.stop()
-                self.picam2.close()
-            except Exception as e:
-                print(f"Cleanup: {e}")
-            self.picam2 = None
 
-    def _start_camera_hardware(self):
-        with self.controller.camera_lock:
-            self.controller.release_shared_camera()
-            try:
-                from picamera2 import Picamera2
-                cam = None
-                for attempt in range(2):
-                    try:
-                        cam = Picamera2()
-                        break
-                    except Exception:
-                        if attempt == 1:
-                            raise
-                        time.sleep(0.4)
-                config = cam.create_preview_configuration(main={"size": (1280, 720), "format": "RGB888"})
-                cam.configure(config)
-                cam.start()
-                time.sleep(0.15)
-                try:
-                    cam.set_controls({"AfMode": 2, "AfRange": 2, "Sharpness": 1.5})
-                except Exception:
-                    pass
-                
-                self.picam2 = cam
-                self.camera_ready = True
-                self.after(0, self._on_camera_started)
-            except Exception as e:
-                err_text = str(e)
-                self.after(0, lambda: self.controller.set_status_led("error"))
-                self.after(0, lambda: self.feed_status.config(text="● SENSOR ERROR", fg=ROSE))
-                self.after(0, lambda: self.video_label.config(text=f"Camera Error:\n{err_text[:100]}"))
-
-    def _on_camera_started(self):
-        self.feed_status.config(text="● LIVE 720p", fg=EMERALD)
-        self._render_loop()
+    def _init_and_start_preview(self):
+        if not self.is_streaming:
+            return
+        ok, err = self.controller.ensure_camera_started()
+        if ok:
+            self.feed_status.config(text="● LIVE 720p", fg=EMERALD)
+            self._render_loop()
+        else:
+            self.controller.set_status_led("error")
+            self.feed_status.config(text="● SENSOR ERROR", fg=ROSE)
+            self.video_label.config(text=f"Camera Error:\n{str(err)[:140]}")
 
     def _load_yolo_model(self):
         try:
             from ultralytics import YOLO
             self.model = YOLO("yolov8n.pt")
-        except Exception: pass
+        except Exception:
+            pass
 
     def _render_loop(self):
-        if not self.is_streaming: return
-        frame = None
-        if self.camera_ready and self.picam2:
-            try:
-                frame = self.picam2.capture_array()
-            except Exception as e:
-                print(f"Frame capture error: {e}")
-                self.controller.set_status_led("error")
-
+        """Updates the Tkinter video preview label at ~25 FPS from the unified camera."""
+        if not self.is_streaming:
+            return
+        frame, err = self.controller.grab_camera_frame()
         if frame is not None:
             self.current_frame = frame
             img = Image.fromarray(frame).resize((350, 260), Image.Resampling.BILINEAR)
             img_tk = ImageTk.PhotoImage(image=img)
             self.video_label.img_tk = img_tk
             self.video_label.configure(image=img_tk, text="")
+        elif err:
+            self.feed_status.config(text="● FRAME ERROR", fg=ROSE)
+            self.video_label.configure(image="", text=f"Capture Error:\n{str(err)[:120]}")
 
         if self.is_streaming:
-            self.loop_id = self.after(33, self._render_loop)
+            self.loop_id = self.after(40, self._render_loop)
 
     def set_macro_focus(self):
-        if self.picam2:
-            try:
-                self.picam2.set_controls({"AfMode": 0, "LensPosition": 8.5})
-                self.feed_status.config(text="● MACRO LOCKED (7cm)", fg=CYAN_ACCENT)
-            except Exception:
-                self.controller.set_status_led("error")
+        if self.controller.set_camera_controls({"AfMode": 0, "LensPosition": 8.5}):
+            self.feed_status.config(text="● MACRO LOCKED (7cm)", fg=CYAN_ACCENT)
         else:
             self.controller.set_status_led("error")
 
     def trigger_autofocus(self):
-        if self.picam2:
-            try:
-                self.picam2.set_controls({"AfMode": 2, "AfRange": 2, "AfTrigger": 0})
-                self.feed_status.config(text="● AF SWEEP ACTIVE", fg=EMERALD)
-            except Exception:
-                self.controller.set_status_led("error")
+        if self.controller.set_camera_controls({"AfMode": 2, "AfRange": 2, "AfTrigger": 0}):
+            self.feed_status.config(text="● AF SWEEP ACTIVE", fg=EMERALD)
         else:
             self.controller.set_status_led("error")
 
     def trigger_analysis(self):
-        if not self.camera_ready or not self.picam2 or self.current_frame is None:
-            self.controller.trigger_error_alert("Camera Error", "Camera feed is not active or hardware failed to initialize.")
+        frame, err = self.controller.grab_camera_frame()
+        if frame is None:
+            self.controller.trigger_error_alert("Camera Error", f"Camera feed is not active:\n{err}")
             return
 
         self.controller.set_status_led("busy")
@@ -1790,7 +1840,7 @@ class VisionAnalyzerView(tk.Frame):
         tk.Label(loading_card, text="ANALYZING COMPONENT & BUILDING DATASHEET...", fg=CYAN_ACCENT, bg=SURFACE_ALT, font=("Helvetica", 8, "bold")).pack(anchor="w")
         tk.Label(loading_card, text="Decoding markings, pinouts, and maximum ratings...", fg=TEXT_MUTED, bg=SURFACE_ALT, font=("Helvetica", 8)).pack(anchor="w", pady=(3, 0))
 
-        full_frame = self.current_frame.copy()
+        full_frame = frame.copy()
         threading.Thread(target=self._run_inference_pipeline, args=(full_frame,), daemon=True).start()
 
     def _query_ai_vision_structured(self, frame_rgb):
@@ -1921,7 +1971,7 @@ class VisionAnalyzerView(tk.Frame):
 
 
 # ==============================================================================
-# CARD-BASED TRANSISTOR CHECKER VIEW
+# 9. CARD-BASED TRANSISTOR CHECKER VIEW (3-PIN ZIF SOCKET ANALYZER)
 # ==============================================================================
 class TransistorCheckerView(tk.Frame):
     def __init__(self, parent, controller):
@@ -2082,6 +2132,9 @@ class TransistorCheckerView(tk.Frame):
         threading.Thread(target=run_thread, daemon=True).start()
 
 
+# ==============================================================================
+# 10. GPIO SIGNAL TESTER VIEW (DIGITAL OUTPUT & 1HZ OSCILLATOR)
+# ==============================================================================
 class LedBlinkerManagerView(tk.Frame):
     def __init__(self, parent, controller):
         super().__init__(parent, bg=BG_DARK)
@@ -2157,7 +2210,7 @@ class LedBlinkerManagerView(tk.Frame):
 
 
 # ==============================================================================
-# SETTINGS & MODERN WI-FI MANAGER VIEWS
+# 11. SYSTEM SETTINGS & TOUCHSCREEN WI-FI MANAGER VIEWS
 # ==============================================================================
 class SettingsView(tk.Frame):
     def __init__(self, parent, controller):
@@ -2203,7 +2256,7 @@ class SettingsView(tk.Frame):
         update_card.pack(fill="x", pady=4)
         
         tk.Label(update_card, text="OTA SOFTWARE REVISION", fg=TEXT_MUTED, bg=SURFACE, font=("Helvetica", 8, "bold")).pack(anchor="w")
-        tk.Label(update_card, text="SmartPin Suite OS v2.0.1 (Single-Instance Camera Lock)", fg=TEXT_MAIN, bg=SURFACE, font=("Helvetica", 10, "bold")).pack(anchor="w", pady=(3, 6))
+        tk.Label(update_card, text="SmartPin Suite OS v2.0.2 (Unified Single-Instance Camera)", fg=TEXT_MAIN, bg=SURFACE, font=("Helvetica", 10, "bold")).pack(anchor="w", pady=(3, 6))
         
         self.update_status_lbl = tk.Label(update_card, text="Ready for sync", fg=EMERALD, bg=SURFACE, font=("Helvetica", 8, "bold"))
         self.update_status_lbl.pack(anchor="w", pady=(0, 4))
@@ -2249,7 +2302,6 @@ class SettingsView(tk.Frame):
 
 
 class WifiManagerView(tk.Frame):
-    """Modern touch-scrollable Wi-Fi Scanner & Connector with On-Screen Keyboard."""
     def __init__(self, parent, controller):
         super().__init__(parent, bg=BG_DARK)
         self.controller = controller
@@ -2385,7 +2437,6 @@ class WifiManagerView(tk.Frame):
         self._rebind_list()
 
     def open_password_modal(self, ssid, security):
-        """Touch-friendly Wi-Fi password modal with integrated on-screen keyboard."""
         if security == "OPEN":
             self._connect_to_wifi(ssid, "")
             return
@@ -2483,6 +2534,10 @@ class WifiManagerView(tk.Frame):
         threading.Thread(target=worker, daemon=True).start()
 
 
+# ==============================================================================
+# 12. APPLICATION ENTRY POINT
+# ==============================================================================
 if __name__ == "__main__":
     app = SmartPinMasterApp()
     app.mainloop()
+
