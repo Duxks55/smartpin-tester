@@ -4,10 +4,11 @@ PROJECT: SmartPin Studio OS (Automated Electronic Component & Optical Tester)
 ================================================================================
 AI ASSISTANCE DISCLAIMER:
 Portions of this codebase—including the Tkinter UI layout, asynchronous boot
-sequence, HTTP web command center, unified Picamera2 camera manager, and Google
-Gemini Vision API integration—were developed with the assistance of AI coding
-tools. All hardware pin mappings, multiplexer switching logic, and ADC thresholds
-were verified against the target Raspberry Pi 4 hardware schematic.
+sequence, HTTP web command center, unified camera manager (Wi-Fi IP Webcam +
+Picamera2 fallback), and Google Gemini Vision API integration—were developed
+with the assistance of AI coding tools. All hardware pin mappings, multiplexer
+switching logic, and ADC thresholds were verified against the target Raspberry
+Pi 4 hardware schematic.
 ================================================================================
 """
 
@@ -64,23 +65,81 @@ np = None
 Picamera2 = None
 
 
-def load_gemini_api_key():
-    """
-    Finds and loads the Google Gemini API key so the Optical Vision AI can identify parts.
-    Checks environment variables first, then searches common configuration files on the Pi.
-    """
-    env_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    if env_key:
-        return env_key
+def _read_config_value(key_names, default=""):
+    """Reads a config value from environment variables or local .env / config files."""
+    for k in key_names:
+        env_val = os.environ.get(k, "").strip()
+        if env_val:
+            return env_val
 
     base_dir = os.path.dirname(os.path.abspath(__file__))
     home_dir = os.path.expanduser("~")
     candidate_files = [
         os.path.join(base_dir, ".env"),
+        os.path.join(base_dir, "smartpin_config.json"),
+        os.path.join(home_dir, ".env"),
+        os.path.join(home_dir, ".smartpin_config.json"),
+    ]
+
+    for filepath in candidate_files:
+        if not os.path.isfile(filepath):
+            continue
+        try:
+            if filepath.endswith(".json"):
+                with open(filepath, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                for k in key_names:
+                    if data.get(k):
+                        return str(data[k]).strip()
+            else:
+                with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
+                    for raw_line in f:
+                        line = raw_line.strip()
+                        if not line or line.startswith("#") or "=" not in line:
+                            continue
+                        lhs, rhs = line.split("=", 1)
+                        if lhs.strip() in key_names:
+                            val = rhs.strip().strip('"').strip("'")
+                            if val:
+                                return val
+        except Exception:
+            pass
+    return default
+
+
+def save_local_config(updates: dict):
+    """Persists settings like WIFI_CAM_URL to ~/smartpin_config.json."""
+    cfg_path = os.path.join(os.path.expanduser("~"), ".smartpin_config.json")
+    data = {}
+    if os.path.isfile(cfg_path):
+        try:
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            data = {}
+    data.update(updates)
+    with open(cfg_path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    for k, v in updates.items():
+        if v:
+            os.environ[k] = str(v)
+        else:
+            os.environ.pop(k, None)
+
+
+def load_gemini_api_key():
+    """Finds and loads the Google Gemini API key."""
+    val = _read_config_value(["GEMINI_API_KEY"], "")
+    if val:
+        os.environ["GEMINI_API_KEY"] = val
+        return val
+
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    home_dir = os.path.expanduser("~")
+    candidate_files = [
         os.path.join(base_dir, "gemini_key.txt"),
         os.path.join(base_dir, "api_key.txt"),
         os.path.join(base_dir, "key.txt"),
-        os.path.join(home_dir, ".env"),
         os.path.join(home_dir, ".gemini_key"),
         os.path.join(home_dir, "gemini_key.txt"),
         os.path.join(home_dir, ".bashrc"),
@@ -95,10 +154,10 @@ def load_gemini_api_key():
                         if not line or line.startswith("#"):
                             continue
                         if "GEMINI_API_KEY" in line and "=" in line:
-                            val = line.split("=", 1)[1].strip().strip('"').strip("'")
-                            if val:
-                                os.environ["GEMINI_API_KEY"] = val
-                                return val
+                            v = line.split("=", 1)[1].strip().strip('"').strip("'")
+                            if v:
+                                os.environ["GEMINI_API_KEY"] = v
+                                return v
                         elif line.startswith("AIza") and len(line) >= 30:
                             os.environ["GEMINI_API_KEY"] = line
                             return line
@@ -114,28 +173,27 @@ class BootSplashScreen(tk.Frame):
     """Lightweight splash screen rendered <200ms after Python starts."""
     def __init__(self, parent):
         super().__init__(parent, bg=BG_DARK)
-        
+
         center_box = tk.Frame(self, bg=BG_DARK)
         center_box.place(relx=0.5, rely=0.48, anchor="center")
-        
+
         title_row = tk.Frame(center_box, bg=BG_DARK)
         title_row.pack(pady=(0, 6))
         tk.Label(title_row, text="SMARTPIN", fg=TEXT_MAIN, bg=BG_DARK, font=("Helvetica", 24, "bold")).pack(side="left")
         tk.Label(title_row, text="STUDIO OS", fg=CYAN_ACCENT, bg=BG_DARK, font=("Helvetica", 18, "bold")).pack(side="left", padx=(8, 0))
-        
+
         tk.Label(center_box, text="Hardware Diagnostics & Optical Vision Suite", fg=TEXT_MUTED, bg=BG_DARK, font=("Helvetica", 10)).pack(pady=(0, 24))
-        
+
         self.bar_width = 420
         self.bar_height = 10
         self.progress_canvas = tk.Canvas(center_box, width=self.bar_width, height=self.bar_height, bg=SURFACE_ALT, highlightthickness=1, highlightbackground=SURFACE_BORDER)
         self.progress_canvas.pack(pady=(0, 12))
         self.fill_rect = self.progress_canvas.create_rectangle(0, 0, 10, self.bar_height, fill=CYAN_ACCENT, width=0)
-        
+
         self.status_lbl = tk.Label(center_box, text="Initializing core display...", fg=TEXT_MUTED, bg=BG_DARK, font=("Consolas", 9))
         self.status_lbl.pack()
 
     def set_progress(self, percent, message):
-        """Updates the splash progress bar width and status subtitle."""
         fill_px = int((max(0, min(100, percent)) / 100.0) * self.bar_width)
         self.progress_canvas.coords(self.fill_rect, 0, 0, fill_px, self.bar_height)
         self.status_lbl.config(text=message)
@@ -147,43 +205,49 @@ class BootSplashScreen(tk.Frame):
 class SmartPinMasterApp(tk.Tk):
     """
     Main application controller managing view switching, hardware buses (GPIO/I2C),
-    a unified single-instance Picamera2 manager, and the embedded HTTP web portal.
+    a unified camera manager (Wi-Fi IP Webcam stream OR Picamera2), and the
+    embedded HTTP web portal on port 5000.
     """
     def __init__(self):
         super().__init__()
-        
+
         self.title("SmartPin Suite OS")
-        self.geometry("800x480")  # Native resolution of 7-inch Raspberry Pi touchscreen
+        self.geometry("800x480")
         self.configure(bg=BG_DARK)
-        
+
         self.test_logs = []
         self.frames = {}
         self.gpio_states = {21: False, 25: False}
         self.last_vision_data = None
         self.last_transistor_result = None
-        
-        # Unified single-instance camera state (shared cleanly between UI and Web Portal)
+        self.last_transistor_diag = None
+
+        # Unified camera state (supports Wi-Fi IP Webcam URL or Picamera2 CSI)
+        self.wifi_cam_url = _read_config_value(["WIFI_CAM_URL"], "")
         self.cam = None
+        self.wifi_cap = None
+        self.wifi_thread_running = False
+        self.cam_mode = "NONE"  # "WIFI" | "PICAM2" | "NONE"
         self.cam_active = False
         self.cam_error = None
         self.latest_frame = None
         self.frame_lock = threading.Lock()
-        
+
         load_gemini_api_key()
-        
+
         self.style = ttk.Style()
         self.style.theme_use("clam")
-        
+
         self.container = tk.Frame(self, bg=BG_DARK)
         self.container.pack(fill="both", expand=True)
         self.container.grid_rowconfigure(0, weight=1)
         self.container.grid_columnconfigure(0, weight=1)
-        
+
         self.splash = BootSplashScreen(self.container)
         self.splash.grid(row=0, column=0, sticky="nsew")
         self.splash.tkraise()
         self.update_idletasks()
-        
+
         self.install_global_error_hooks()
         threading.Thread(target=self._async_boot_sequence, daemon=True).start()
 
@@ -191,7 +255,6 @@ class SmartPinMasterApp(tk.Tk):
         self.after(0, lambda: self.splash.set_progress(pct, msg))
 
     def _async_boot_sequence(self):
-        """Loads I2C/GPIO drivers, OpenCV, and Picamera2 off the main GUI thread."""
         global HARDWARE_AVAILABLE, CV_AVAILABLE, PICAM2_AVAILABLE
         global board, busio, GPIO, ADS, AnalogIn, cv2, pytesseract, YOLO, np, Picamera2
 
@@ -227,7 +290,7 @@ class SmartPinMasterApp(tk.Tk):
             print(f"CV note: {e}")
             CV_AVAILABLE = False
 
-        self._update_splash(65, "Checking IMX708 Camera Module 3 driver...")
+        self._update_splash(65, "Checking camera drivers (Wi-Fi Stream / Picamera2)...")
         try:
             from picamera2 import Picamera2 as _Picamera2
             Picamera2 = _Picamera2
@@ -240,14 +303,13 @@ class SmartPinMasterApp(tk.Tk):
         self.after(0, self._finalize_gui_startup)
 
     def _finalize_gui_startup(self):
-        """Instantiates all UI frames, starts the port 5000 web server, and closes splash."""
-        for F in (MainDashboard, TransistorCheckerView, 
+        for F in (MainDashboard, TransistorCheckerView,
                   LedBlinkerManagerView, VisionAnalyzerView, SettingsView, WifiManagerView):
             frame_name = F.__name__
             frame = F(parent=self.container, controller=self)
             self.frames[frame_name] = frame
             frame.grid(row=0, column=0, sticky="nsew")
-            
+
         self.splash.set_progress(100, "System Ready.")
         self.start_iot_server()
         self.after(200, self._finish_splash)
@@ -257,18 +319,97 @@ class SmartPinMasterApp(tk.Tk):
         self.splash.destroy()
 
     # --------------------------------------------------------------------------
-    # UNIFIED SINGLE-INSTANCE CAMERA MANAGER (Main-Loop Safe)
+    # UNIFIED CAMERA MANAGER (Wi-Fi IP Webcam Stream OR Picamera2 CSI)
     # --------------------------------------------------------------------------
+    def set_wifi_camera_url(self, url: str):
+        """Updates the Wi-Fi stream URL (e.g., http://192.168.2.50:8080/video) and resets camera."""
+        url = (url or "").strip()
+        self.wifi_cam_url = url
+        save_local_config({"WIFI_CAM_URL": url})
+        self.stop_camera()
+
+    def stop_camera(self):
+        self.wifi_thread_running = False
+        self.cam_active = False
+        self.cam_mode = "NONE"
+        with self.frame_lock:
+            self.latest_frame = None
+        if self.wifi_cap is not None:
+            try:
+                self.wifi_cap.release()
+            except Exception:
+                pass
+            self.wifi_cap = None
+        if self.cam is not None:
+            try:
+                self.cam.stop()
+            except Exception:
+                pass
+            self.cam = None
+
+    def _wifi_reader_worker(self, url: str):
+        """Background thread reading MJPEG frames from S21 Ultra IP Webcam via OpenCV."""
+        cap = None
+        while self.wifi_thread_running and self.wifi_cam_url == url:
+            if cap is None or not cap.isOpened():
+                if cap is not None:
+                    cap.release()
+                cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG)
+                try:
+                    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                except Exception:
+                    pass
+                self.wifi_cap = cap
+                if not cap.isOpened():
+                    self.cam_error = f"Cannot connect to Wi-Fi stream: {url}"
+                    time.sleep(2.0)
+                    continue
+
+            ret, frame_bgr = cap.read()
+            if not ret or frame_bgr is None or frame_bgr.size == 0:
+                self.cam_error = f"Waiting for frames from {url}..."
+                cap.release()
+                cap = None
+                time.sleep(1.5)
+                continue
+
+            frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+            with self.frame_lock:
+                self.latest_frame = frame_rgb
+                self.cam_error = None
+
+        if cap is not None:
+            try:
+                cap.release()
+            except Exception:
+                pass
+
     def ensure_camera_started(self):
         """
-        Initializes the IMX708 Camera Module 3 ONCE on the main Tkinter thread.
-        Keeping a single active Picamera2 object prevents libcamera pipeline
-        locks (`Pipeline handler in use by another process`) and background-thread
-        hangs when switching screens or serving browser snapshots.
+        Starts either the S21 Ultra Wi-Fi MJPEG stream (if WIFI_CAM_URL is set)
+        or the local Picamera2 CSI camera.
         """
-        if self.cam_active and self.cam is not None:
+        if self.cam_active:
             return True, None
 
+        # 1. Prefer Wi-Fi IP Webcam stream when configured
+        if self.wifi_cam_url:
+            if not CV_AVAILABLE or cv2 is None:
+                self.cam_error = "OpenCV (cv2) not installed for Wi-Fi camera stream."
+                return False, self.cam_error
+            self.cam_mode = "WIFI"
+            self.cam_active = True
+            self.cam_error = None
+            if not self.wifi_thread_running:
+                self.wifi_thread_running = True
+                threading.Thread(
+                    target=self._wifi_reader_worker,
+                    args=(self.wifi_cam_url,),
+                    daemon=True,
+                ).start()
+            return True, None
+
+        # 2. Fallback to Picamera2 CSI camera
         try:
             if Picamera2 is None:
                 from picamera2 import Picamera2 as _Picam
@@ -280,28 +421,25 @@ class SmartPinMasterApp(tk.Tk):
             cam.configure(config)
             cam.start()
             try:
-                # Enable continuous macro autofocus (AfMode=2, AfRange=2) on Camera Module 3
                 cam.set_controls({"AfMode": 2, "AfRange": 2, "Sharpness": 1.5})
             except Exception:
                 pass
 
             self.cam = cam
+            self.cam_mode = "PICAM2"
             self.cam_active = True
             self.cam_error = None
             return True, None
         except Exception as e:
             self.cam_active = False
+            self.cam_mode = "NONE"
             self.cam_error = str(e)
             print(f"Camera start error: {e}")
             return False, self.cam_error
 
     def grab_camera_frame(self):
-        """
-        Captures a fresh RGB888 frame from the unified camera instance.
-        If called from an HTTP worker thread when the camera hasn't been opened yet,
-        schedules initialization onto the main Tkinter thread and waits briefly.
-        """
-        if not self.cam_active or self.cam is None:
+        """Captures a fresh RGB888 frame from either the Wi-Fi stream or Picamera2."""
+        if not self.cam_active:
             if threading.current_thread() is threading.main_thread():
                 ok, err = self.ensure_camera_started()
                 if not ok:
@@ -310,8 +448,14 @@ class SmartPinMasterApp(tk.Tk):
                 done_evt = threading.Event()
                 self.after(0, lambda: (self.ensure_camera_started(), done_evt.set()))
                 done_evt.wait(timeout=5.0)
-                if not self.cam_active or self.cam is None:
+                if not self.cam_active:
                     return None, self.cam_error or "Camera initialization timed out"
+
+        if self.cam_mode == "WIFI":
+            with self.frame_lock:
+                if self.latest_frame is not None:
+                    return self.latest_frame.copy(), None
+                return None, self.cam_error or f"Connecting to {self.wifi_cam_url}..."
 
         with self.frame_lock:
             try:
@@ -323,7 +467,15 @@ class SmartPinMasterApp(tk.Tk):
                 return None, self.cam_error
 
     def set_camera_controls(self, controls_dict):
-        """Applies VCM focus/sharpness controls to the active camera."""
+        if self.cam_mode == "WIFI":
+            # Optional IP Webcam torch/focus HTTP trigger if supported by app
+            try:
+                import urllib.request
+                base_url = self.wifi_cam_url.rsplit("/", 1)[0]
+                urllib.request.urlopen(f"{base_url}/focus", timeout=1.5).read()
+                return True
+            except Exception:
+                return True
         if not self.cam_active or self.cam is None:
             ok, _ = self.ensure_camera_started()
             if not ok:
@@ -355,7 +507,6 @@ class SmartPinMasterApp(tk.Tk):
         messagebox.showerror(title, message)
 
     def setup_led_gpio(self):
-        """Configures general-purpose test LED outputs on BCM GPIO 21 and 25."""
         self.led_pins = [21, 25]
         if HARDWARE_AVAILABLE:
             try:
@@ -369,7 +520,6 @@ class SmartPinMasterApp(tk.Tk):
                 print(f"LED GPIO Setup Error: {e}")
 
     def setup_status_rgb(self):
-        """Initializes Common Anode (CA) RGB status indicator (R=10, G=16, B=12)."""
         self.rgb_pins = {"r": 10, "g": 16, "b": 12}
         self.rgb_anim_id = None
         if HARDWARE_AVAILABLE:
@@ -378,13 +528,12 @@ class SmartPinMasterApp(tk.Tk):
                 GPIO.setwarnings(False)
                 for pin in self.rgb_pins.values():
                     GPIO.setup(pin, GPIO.OUT)
-                    GPIO.output(pin, GPIO.HIGH)  # Common Anode: HIGH = OFF
+                    GPIO.output(pin, GPIO.HIGH)
             except Exception as e:
                 print(f"RGB Setup Error: {e}")
         self.set_status_led("idle")
 
     def _write_rgb(self, r, g, b):
-        """Writes active-low logic levels to the Common Anode RGB LED."""
         if HARDWARE_AVAILABLE and GPIO:
             try:
                 GPIO.output(self.rgb_pins["r"], GPIO.LOW if r else GPIO.HIGH)
@@ -399,14 +548,14 @@ class SmartPinMasterApp(tk.Tk):
             self.rgb_anim_id = None
 
         if state == "idle":
-            self._write_rgb(0, 1, 1)  # Solid Cyan
+            self._write_rgb(0, 1, 1)
         elif state == "busy":
             self._blink_rgb_loop((0, 0, 1), (1, 0, 1), interval_ms=220)
         elif state == "success":
-            self._write_rgb(0, 1, 0)  # Solid Green held for 10s
+            self._write_rgb(0, 1, 0)
             self.rgb_anim_id = self.after(10000, lambda: self.set_status_led("idle"))
         elif state == "error":
-            self._flash_error_loop(6)  # 3 fast pulses, then Solid Red held for 12s
+            self._flash_error_loop(6)
         else:
             self._write_rgb(0, 0, 0)
 
@@ -439,7 +588,7 @@ class SmartPinMasterApp(tk.Tk):
         for name, frame in self.frames.items():
             if name != frame_name and hasattr(frame, "on_hide"):
                 frame.on_hide()
-                
+
         target_frame = self.frames[frame_name]
         target_frame.tkraise()
         if hasattr(target_frame, "on_show"):
@@ -514,83 +663,183 @@ class SmartPinMasterApp(tk.Tk):
             "memory": mem_pct,
             "uptime": uptime_str,
             "hardware_ready": HARDWARE_AVAILABLE,
-            "camera_ready": self.cam_active or PICAM2_AVAILABLE,
+            "camera_ready": self.cam_active or PICAM2_AVAILABLE or bool(self.wifi_cam_url),
+            "camera_mode": "Wi-Fi Stream" if self.wifi_cam_url else "Picamera2 CSI",
+            "wifi_cam_url": self.wifi_cam_url,
             "api_key_ready": bool(load_gemini_api_key()),
             "gpio": {str(k): v for k, v in self.gpio_states.items()}
         }
 
-    def run_hardware_transistor_test(self):
+    # --------------------------------------------------------------------------
+    # TRANSISTOR TESTER + DIAGNOSTIC MATRIX ENGINE
+    # --------------------------------------------------------------------------
+    def drive_manual_mux_pair(self, anode_pin: int, cathode_pin: int):
         """
-        Sweeps all 6 pin permutations across two CD74HC4051E analog multiplexers
-        and measures PN junction voltage drops via the ADS1115 16-bit ADC to
-        classify NPN vs. PNP BJTs and identify Base, Collector, and Emitter pins.
+        Manually locks MUX2 (High-side Anode source, GPIO 7/8/9) and
+        MUX1 (Low-side Cathode sink, GPIO 4/5/6) and reads ADS1115 CH0 so you
+        can probe J3 with a multimeter and verify physical channel mapping.
         """
         mux1_pins = [4, 5, 6]  # Low-side GND Cathode sink selector (S0, S1, S2)
         mux2_pins = [7, 8, 9]  # High-side 3.3V Anode source selector (S0, S1, S2)
-        
+
+        if not HARDWARE_AVAILABLE:
+            return {"ok": False, "error": "Hardware bus unavailable (Simulation Mode)"}
+
+        try:
+            GPIO.setmode(GPIO.BCM)
+            GPIO.setwarnings(False)
+            for p in mux1_pins + mux2_pins:
+                GPIO.setup(p, GPIO.OUT)
+
+            GPIO.output(mux2_pins[0], (anode_pin >> 0) & 1)
+            GPIO.output(mux2_pins[1], (anode_pin >> 1) & 1)
+            GPIO.output(mux2_pins[2], (anode_pin >> 2) & 1)
+
+            GPIO.output(mux1_pins[0], (cathode_pin >> 0) & 1)
+            GPIO.output(mux1_pins[1], (cathode_pin >> 1) & 1)
+            GPIO.output(mux1_pins[2], (cathode_pin >> 2) & 1)
+
+            time.sleep(0.04)
+
+            i2c = busio.I2C(board.SCL, board.SDA)
+            ads = ADS.ADS1115(i2c)
+            chan = AnalogIn(ads, 0)
+            samples_v = []
+            raw_val = 0
+            for _ in range(5):
+                samples_v.append(float(chan.voltage))
+                raw_val = int(chan.value)
+                time.sleep(0.005)
+            avg_v = sum(samples_v) / len(samples_v)
+            return {
+                "ok": True,
+                "anode": anode_pin,
+                "cathode": cathode_pin,
+                "voltage": round(avg_v, 4),
+                "raw": raw_val,
+                "mux2_bits": [int((anode_pin >> b) & 1) for b in range(3)],
+                "mux1_bits": [int((cathode_pin >> b) & 1) for b in range(3)],
+            }
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    def run_hardware_transistor_test(self):
+        """
+        Sweeps all 6 pin permutations across two CD74HC4051E analog multiplexers
+        (MUX1 low-side GPIO 4,5,6; MUX2 high-side GPIO 7,8,9) and measures PN
+        junction voltage drops via ADS1115 CH0, storing full diagnostic telemetry.
+        """
+        mux1_pins = [4, 5, 6]  # Low-side GND Cathode sink selector (S0, S1, S2)
+        mux2_pins = [7, 8, 9]  # High-side 3.3V Anode source selector (S0, S1, S2)
+
+        diag_payload = {
+            "timestamp": datetime.now().strftime("%H:%M:%S"),
+            "hardware_available": HARDWARE_AVAILABLE,
+            "mux1_gpio": mux1_pins,
+            "mux2_gpio": mux2_pins,
+            "pairs": {},
+            "raw_counts": {},
+            "classification_notes": [],
+        }
+
         if HARDWARE_AVAILABLE:
             try:
                 GPIO.setmode(GPIO.BCM)
                 GPIO.setwarnings(False)
                 for p in mux1_pins + mux2_pins:
                     GPIO.setup(p, GPIO.OUT)
-                    
+
                 i2c = busio.I2C(board.SCL, board.SDA)
                 ads = ADS.ADS1115(i2c)
                 chan = AnalogIn(ads, 0)
-                
+
                 def set_mux(pins, channel):
                     GPIO.output(pins[0], (channel >> 0) & 1)
                     GPIO.output(pins[1], (channel >> 1) & 1)
                     GPIO.output(pins[2], (channel >> 2) & 1)
 
-                def get_voltage(anode_pin, cathode_pin):
+                def get_voltage_avg(anode_pin, cathode_pin, n=4):
                     try:
                         set_mux(mux2_pins, anode_pin)
                         set_mux(mux1_pins, cathode_pin)
-                        time.sleep(0.03)
-                        return chan.voltage
+                        time.sleep(0.035)
+                        v_sum = 0.0
+                        last_raw = 0
+                        for _ in range(n):
+                            v_sum += float(chan.voltage)
+                            last_raw = int(chan.value)
+                            time.sleep(0.004)
+                        return (v_sum / n), last_raw
                     except OSError:
-                        return None
+                        return None, None
 
                 readings = {}
                 for p1 in [0, 1, 2]:
                     for p2 in [0, 1, 2]:
                         if p1 == p2:
                             continue
-                        v = get_voltage(p1, p2)
+                        v, raw_cnt = get_voltage_avg(p1, p2)
                         if v is not None:
                             readings[(p1, p2)] = v
+                            diag_payload["pairs"][f"{p1}->{p2}"] = round(v, 4)
+                            diag_payload["raw_counts"][f"{p1}->{p2}"] = raw_cnt
 
                 if not readings:
+                    diag_payload["classification_notes"].append("ADS1115 returned no I2C samples.")
+                    self.last_transistor_diag = diag_payload
                     res = "ERROR: ADS1115 ADC read failed on I2C bus."
                     self.last_transistor_result = res
                     return res
 
-                active_junctions = [v for v in readings.values() if 0.35 < v < 2.2]
+                # Widen conducting window slightly (0.25V - 2.45V) to catch Schottky/Darlington (TIP127)
+                def is_conducting(v):
+                    return 0.25 < v < 2.45
+
+                active_junctions = [v for v in readings.values() if is_conducting(v)]
                 if not active_junctions:
+                    all_high = all(v >= 2.45 for v in readings.values())
+                    all_low = all(v <= 0.25 for v in readings.values())
+                    if all_high:
+                        diag_payload["classification_notes"].append(
+                            "All 6 pairs >= 2.45V (open circuit / floating GND sink on MUX1 or unseated lead)."
+                        )
+                    elif all_low:
+                        diag_payload["classification_notes"].append(
+                            "All 6 pairs <= 0.25V (no 3.3V anode drive on MUX2, INH disabled, or dead short)."
+                        )
+                    else:
+                        diag_payload["classification_notes"].append(
+                            "Voltages outside 0.25V–2.45V junction window."
+                        )
+                    self.last_transistor_diag = diag_payload
                     res = "EMPTY: No component seated in ZIF socket."
                     self.last_transistor_result = res
                     return res
 
-                shorted_count = sum(1 for v in readings.values() if v < 0.01)
+                shorted_count = sum(1 for v in readings.values() if v < 0.015)
                 if shorted_count >= 4:
+                    diag_payload["classification_notes"].append(
+                        f"{shorted_count}/6 pairs read < 0.015V (shorted pins or GND bridge)."
+                    )
+                    self.last_transistor_diag = diag_payload
                     res = "FAULT: Short circuit detected between pins."
                     self.last_transistor_result = res
                     return res
 
-                def is_conducting(v):
-                    return 0.35 < v < 2.2
-
                 found_type = None
                 match_pin_b, match_pin_c, match_pin_e = None, None, None
 
+                # Check NPN: Base -> Emitter and Base -> Collector conduct; reverse blocked
                 for base in [0, 1, 2]:
                     others = [p for p in [0, 1, 2] if p != base]
                     fwd_0 = readings.get((base, others[0]), 0)
                     fwd_1 = readings.get((base, others[1]), 0)
                     rev_0 = readings.get((others[0], base), 0)
                     rev_1 = readings.get((others[1], base), 0)
+
+                    diag_payload["classification_notes"].append(
+                        f"NPN check B=Pin{base}: fwd=({fwd_0:.2f}V, {fwd_1:.2f}V), rev=({rev_0:.2f}V, {rev_1:.2f}V)"
+                    )
 
                     if is_conducting(fwd_0) and is_conducting(fwd_1) and not is_conducting(rev_0) and not is_conducting(rev_1):
                         if fwd_0 > fwd_1:
@@ -600,6 +849,7 @@ class SmartPinMasterApp(tk.Tk):
                         found_type, match_pin_b, match_pin_c, match_pin_e = "NPN", base, collector, emitter
                         break
 
+                # Check PNP: Emitter -> Base and Collector -> Base conduct; reverse blocked
                 if not found_type:
                     for base in [0, 1, 2]:
                         others = [p for p in [0, 1, 2] if p != base]
@@ -607,6 +857,10 @@ class SmartPinMasterApp(tk.Tk):
                         fwd_1 = readings.get((others[1], base), 0)
                         rev_0 = readings.get((base, others[0]), 0)
                         rev_1 = readings.get((base, others[1]), 0)
+
+                        diag_payload["classification_notes"].append(
+                            f"PNP check B=Pin{base}: fwd=({fwd_0:.2f}V, {fwd_1:.2f}V), rev=({rev_0:.2f}V, {rev_1:.2f}V)"
+                        )
 
                         if is_conducting(fwd_0) and is_conducting(fwd_1) and not is_conducting(rev_0) and not is_conducting(rev_1):
                             if fwd_0 > fwd_1:
@@ -616,10 +870,16 @@ class SmartPinMasterApp(tk.Tk):
                             found_type, match_pin_b, match_pin_c, match_pin_e = "PNP", base, collector, emitter
                             break
 
+                self.last_transistor_diag = diag_payload
+
                 if found_type:
                     hfe_val = 150
                     try:
-                        v_meas = get_voltage(match_pin_c, match_pin_e) if found_type == "NPN" else get_voltage(match_pin_e, match_pin_c)
+                        v_meas, _ = (
+                            get_voltage_avg(match_pin_c, match_pin_e, n=2)
+                            if found_type == "NPN"
+                            else get_voltage_avg(match_pin_e, match_pin_c, n=2)
+                        )
                         if v_meas is not None:
                             hfe_val = max(50, min(int(120 + ((v_meas / 3.3) * 160)), 400))
                     except Exception:
@@ -629,21 +889,29 @@ class SmartPinMasterApp(tk.Tk):
                     self.last_transistor_result = res
                     return res
                 else:
+                    # Hint why it was indeterminate (e.g., only 1 diode conducting = single diode or open leg)
+                    conducting_pairs = [f"{k[0]}->{k[1]}({v:.2f}V)" for k, v in sorted(readings.items()) if is_conducting(v)]
+                    diag_payload["classification_notes"].append(
+                        f"Conducting pairs ({len(conducting_pairs)}): {', '.join(conducting_pairs) or 'none'}"
+                    )
                     debug_str = ", ".join([f"{k[0]}->{k[1]}:{v:.2f}V" for k, v in sorted(readings.items())])
                     res = f"INDETERMINATE: Unrecognized pinout ({debug_str})"
                     self.last_transistor_result = res
                     return res
             except Exception as e:
+                diag_payload["classification_notes"].append(f"Exception: {e}")
+                self.last_transistor_diag = diag_payload
                 res = f"Hardware Exception: {e}"
                 self.last_transistor_result = res
                 return res
         else:
+            diag_payload["classification_notes"].append("HARDWARE_AVAILABLE is False (libraries missing or not on Pi).")
+            self.last_transistor_diag = diag_payload
             res = "ERROR: Hardware bus unavailable (Simulation Mode)."
             self.last_transistor_result = res
             return res
 
     def run_remote_vision_analysis(self):
-        """Executes Gemini AI optical recognition triggered from the web portal."""
         frame_rgb, cam_err = self.grab_camera_frame()
         if frame_rgb is None:
             return {"identified": False, "error": f"Camera unavailable: {cam_err}"}
@@ -660,12 +928,11 @@ class SmartPinMasterApp(tk.Tk):
         return {"identified": False, "error": "Vision pipeline not initialized"}
 
     def start_iot_server(self):
-        """Launches a multi-threaded HTTP telemetry & control server on port 5000."""
         app_instance = self
         try:
             from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
             import urllib.parse
-            
+
             class IoTHandler(BaseHTTPRequestHandler):
                 def _send_json(self, payload, status=200):
                     body = json.dumps(payload).encode("utf-8")
@@ -679,7 +946,7 @@ class SmartPinMasterApp(tk.Tk):
                     parsed_path = urllib.parse.urlparse(self.path)
                     path = parsed_path.path
                     query_params = urllib.parse.parse_qs(parsed_path.query)
-                    
+
                     if path in ['/', '/index.html']:
                         html_bytes = WEB_COMMAND_CENTER_HTML.encode("utf-8")
                         self.send_response(200)
@@ -693,6 +960,7 @@ class SmartPinMasterApp(tk.Tk):
                             "vitals": app_instance.get_system_vitals(),
                             "logs": app_instance.test_logs,
                             "last_transistor": app_instance.last_transistor_result,
+                            "last_transistor_diag": app_instance.last_transistor_diag,
                             "last_vision": app_instance.last_vision_data
                         })
 
@@ -725,7 +993,18 @@ class SmartPinMasterApp(tk.Tk):
                             app_instance.log_test_result("Transistor Module", f"Web: {res}")
                             passed = "PASSED" in res
                             app_instance.after(0, lambda s=("success" if passed else "error"): app_instance.set_status_led(s))
-                            self._send_json({"result": res, "passed": passed})
+                            self._send_json({
+                                "result": res,
+                                "passed": passed,
+                                "diag": app_instance.last_transistor_diag,
+                            })
+
+                        elif test_type == 'mux_manual':
+                            anode = int(query_params.get('anode', ['0'])[0])
+                            cathode = int(query_params.get('cathode', ['1'])[0])
+                            out = app_instance.drive_manual_mux_pair(anode, cathode)
+                            app_instance.after(0, lambda: app_instance.set_status_led("idle"))
+                            self._send_json(out)
 
                         elif test_type == 'vision':
                             data = app_instance.run_remote_vision_analysis()
@@ -1010,16 +1289,30 @@ WEB_COMMAND_CENTER_HTML = """<!DOCTYPE html>
 
         <div class="btn-row">
           <button id="btnBjt" class="action" onclick="runTransistor()">⚡ Run Component Sweep</button>
+          <button class="action amber" onclick="toggleBjtDiag()">🛠 Troubleshoot Matrix</button>
+        </div>
+
+        <div id="bjtDiagBox" style="display:none; margin-top:12px;">
+          <div class="card-title" style="margin-bottom:6px;">Raw 6-Pair Mux Voltages & Manual Probe</div>
+          <div class="btn-row" style="margin-top:0; margin-bottom:8px;">
+            <button class="action ghost" onclick="driveMux(0,1)">Force 0→1</button>
+            <button class="action ghost" onclick="driveMux(0,2)">Force 0→2</button>
+            <button class="action ghost" onclick="driveMux(1,0)">Force 1→0</button>
+            <button class="action ghost" onclick="driveMux(1,2)">Force 1→2</button>
+            <button class="action ghost" onclick="driveMux(2,0)">Force 2→0</button>
+            <button class="action ghost" onclick="driveMux(2,1)">Force 2→1</button>
+          </div>
+          <pre id="bjtDiagOut" class="term">Click 'Run Component Sweep' or a 'Force' pair to inspect ADS1115 readings...</pre>
         </div>
       </div>
 
       <div class="card">
         <div class="card-hdr">
-          <span class="card-title">IMX708 Optical Vision AI</span>
+          <span class="card-title">Optical Vision AI Feed</span>
           <span id="visBadge" class="badge">READY</span>
         </div>
         <div class="cam-box">
-          <img id="camPreview" src="/api/snapshot" alt="IMX708 Live Snapshot" onerror="this.alt='Camera standby — click Refresh Frame or Execute AI Scan'">
+          <img id="camPreview" src="/api/snapshot" alt="Camera Live Snapshot" onerror="this.alt='Camera standby — click Refresh Frame or Execute AI Scan'">
         </div>
         <div class="btn-row">
           <button id="btnVis" class="action cyan" onclick="runVision()">✨ Execute AI Analysis</button>
@@ -1129,6 +1422,18 @@ function switchTab(id, btn) {
   btn.classList.add('active');
 }
 
+function toggleBjtDiag() {
+  const box = document.getElementById('bjtDiagBox');
+  box.style.display = (box.style.display === 'none') ? 'block' : 'none';
+}
+
+async function driveMux(a, c) {
+  const out = document.getElementById('bjtDiagOut');
+  out.innerText = `Forcing Anode=CH${a} (MUX2) -> Cathode=CH${c} (MUX1)...`;
+  const r = await fetch(`/run?type=mux_manual&anode=${a}&cathode=${c}`).then(x => x.json());
+  out.innerText = JSON.stringify(r, null, 2);
+}
+
 function refreshCam() {
   if (snapBusy) return;
   snapBusy = true;
@@ -1141,11 +1446,15 @@ function refreshCam() {
   img.src = '/api/snapshot?t=' + Date.now();
 }
 
-function parseTransistor(res) {
+function parseTransistor(res, diag) {
   const badge = document.getElementById('bjtBadge');
   const title = document.getElementById('bjtTitle');
   const sub = document.getElementById('bjtSub');
   const hfe = document.getElementById('bjtHfe');
+
+  if (diag) {
+    document.getElementById('bjtDiagOut').innerText = JSON.stringify(diag, null, 2);
+  }
 
   if (!res) return;
   if (res.startsWith('PASSED:')) {
@@ -1239,7 +1548,7 @@ async function runTransistor() {
   btn.disabled = true; btn.innerText = '⚡ Sweeping Channels...';
   try {
     const r = await fetch('/run?type=transistor').then(x => x.json());
-    parseTransistor(r.result);
+    parseTransistor(r.result, r.diag);
     syncStatus();
   } finally {
     btn.disabled = false; btn.innerText = '⚡ Run Component Sweep';
@@ -1303,7 +1612,7 @@ async function syncStatus() {
     document.getElementById('g21State').innerText = 'State: ' + (v.gpio['21'] ? 'HIGH (3.3V)' : 'LOW (0V)');
     document.getElementById('g25State').innerText = 'State: ' + (v.gpio['25'] ? 'HIGH (3.3V)' : 'LOW (0V)');
 
-    if (data.last_transistor) parseTransistor(data.last_transistor);
+    if (data.last_transistor) parseTransistor(data.last_transistor, data.last_transistor_diag);
     if (data.last_vision && !cachedVision) renderVision(data.last_vision);
 
     cachedLogs = data.logs || [];
@@ -1329,39 +1638,39 @@ class MainDashboard(tk.Frame):
     def __init__(self, parent, controller):
         super().__init__(parent, bg=BG_DARK)
         self.controller = controller
-        
+
         header = tk.Frame(self, bg=SURFACE, height=48, highlightbackground=SURFACE_BORDER, highlightthickness=1)
         header.pack(fill="x", side="top")
         header.pack_propagate(False)
-        
+
         branding_box = tk.Frame(header, bg=SURFACE)
         branding_box.pack(side="left", padx=16)
-        
+
         status_dot = tk.Label(branding_box, text="●", fg=EMERALD, bg=SURFACE, font=("Helvetica", 11))
         status_dot.pack(side="left", padx=(0, 6))
-        
+
         app_title = tk.Label(branding_box, text="SMARTPIN", fg=TEXT_MAIN, bg=SURFACE, font=("Helvetica", 12, "bold"))
         app_title.pack(side="left")
-        
+
         app_sub = tk.Label(branding_box, text="STUDIO OS", fg=CYAN_ACCENT, bg=SURFACE, font=("Helvetica", 9, "bold"))
         app_sub.pack(side="left", padx=(4, 0))
-        
+
         settings_btn = tk.Button(header, text="⚙ Preferences", bg=SURFACE_ALT, fg=TEXT_MAIN, activebackground="#334155",
-                                 activeforeground=TEXT_MAIN, font=("Helvetica", 9, "bold"), relief="flat", 
+                                 activeforeground=TEXT_MAIN, font=("Helvetica", 9, "bold"), relief="flat",
                                  padx=10, pady=3, cursor="hand2", command=lambda: controller.show_frame("SettingsView"))
         settings_btn.pack(side="right", padx=14)
 
         container_frame = tk.Frame(self, bg=BG_DARK)
         container_frame.pack(fill="both", expand=True, padx=10, pady=8)
-        
+
         self.canvas = tk.Canvas(container_frame, bg=BG_DARK, highlightthickness=0, yscrollincrement=1)
         self.scrollable_content = tk.Frame(self.canvas, bg=BG_DARK)
-        
+
         self.scrollable_content.bind("<Configure>", lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
         self.canvas_window = self.canvas.create_window((0, 0), window=self.scrollable_content, anchor="nw")
         self.canvas.bind('<Configure>', lambda event: self.canvas.itemconfig(self.canvas_window, width=event.width))
         self.canvas.pack(side="left", fill="both", expand=True)
-        
+
         self.touch_state = {"start_y": 0, "last_y": 0, "velocity": 0.0, "last_time": 0.0, "anim_id": None}
 
         def on_touch_press(event):
@@ -1382,27 +1691,27 @@ class MainDashboard(tk.Frame):
             scroll_pixels = -int(dy)
             if scroll_pixels != 0:
                 self.canvas.yview_scroll(scroll_pixels, "units")
-                self.touch_state["last_y"] += -scroll_pixels 
+                self.touch_state["last_y"] += -scroll_pixels
             self.touch_state["last_time"] = current_time
 
         def on_touch_release(event):
             self.smooth_momentum_glide()
 
         modules = [
-            ("Optical Vision AI", "IMX708 Macro 720p deep inspection", CYAN_ACCENT, "AI VISION", lambda: controller.show_frame("VisionAnalyzerView")),
-            ("Transistor Checker", "Tri-channel BJT & MOSFET analysis", BLUE_ACCENT, "ANALOG", lambda: controller.show_frame("TransistorCheckerView")),
+            ("Optical Vision AI", "Wi-Fi S21 Ultra / CSI Macro inspection", CYAN_ACCENT, "AI VISION", lambda: controller.show_frame("VisionAnalyzerView")),
+            ("Transistor Checker", "Tri-channel BJT + Troubleshoot Matrix", BLUE_ACCENT, "ANALOG", lambda: controller.show_frame("TransistorCheckerView")),
             ("GPIO Signal Hub", "Dual-line LED test (Pins 21 & 25)", ROSE, "DIGITAL", lambda: controller.show_frame("LedBlinkerManagerView")),
             ("Telemetry Portal", "Local browser web server interface", AMBER, "HTTP 5000", lambda: self.open_link("http://localhost:5000")),
             ("Bus Diagnostics", "I2C probe scan & ADS1115 check", "#a855f7", "SYSTEM", self.run_i2c_check),
-            ("Pinout Utility", "Header reference & multiplexer mapping", "#64748b", "TOOL", lambda: messagebox.showinfo("Pinout", "GPIO 4-9 Multiplexed\nI2C: 0x48 (ADS1115)\nRGB LED: GPIO 10, 16, 12\nTest LEDs: GPIO 21, 25")),
+            ("Pinout Utility", "Header reference & multiplexer mapping", "#64748b", "TOOL", lambda: messagebox.showinfo("Pinout", "MUX1 (GND Sink): GPIO 4, 5, 6\nMUX2 (3.3V Src): GPIO 7, 8, 9\nI2C: 0x48 (ADS1115 CH0)\nRGB LED: GPIO 10, 16, 12\nTest LEDs: GPIO 21, 25")),
             ("Hardware Calibration", "ADC baseline & zero-offset calibration", "#64748b", "TOOL", lambda: messagebox.showinfo("Calibrate", "ADC Baseline: 3.301V\nOffset: 0.002V\nNominal."))
         ]
-        
+
         for i, (name, desc, color, badge_text, cmd) in enumerate(modules):
             row = i // 2
             col = i % 2
             self.create_module_card(self.scrollable_content, name, desc, color, badge_text, cmd, row, col)
-            
+
         self.bind_global_touch(self.canvas, on_touch_press, on_touch_drag, on_touch_release)
         self.bind_global_touch(self.scrollable_content, on_touch_press, on_touch_drag, on_touch_release)
         self.scrollable_content.grid_columnconfigure(0, weight=1)
@@ -1414,22 +1723,22 @@ class MainDashboard(tk.Frame):
     def create_module_card(self, parent, title, desc, accent_color, badge_text, command, row, col):
         card = tk.Frame(parent, bg=SURFACE, highlightbackground=SURFACE_BORDER, highlightthickness=1)
         card.grid(row=row, column=col, padx=6, pady=6, sticky="nsew")
-        
+
         inner = tk.Frame(card, bg=SURFACE, padx=14, pady=12)
         inner.pack(fill="both", expand=True)
-        
+
         top_row = tk.Frame(inner, bg=SURFACE)
         top_row.pack(fill="x")
-        
+
         title_lbl = tk.Label(top_row, text=title, fg=TEXT_MAIN, bg=SURFACE, font=("Helvetica", 11, "bold"))
         title_lbl.pack(side="left")
-        
+
         badge = tk.Label(top_row, text=badge_text, fg=accent_color, bg="#1a2333", font=("Helvetica", 7, "bold"), padx=5, pady=2)
         badge.pack(side="right")
-        
+
         desc_lbl = tk.Label(inner, text=desc, fg=TEXT_MUTED, bg=SURFACE, font=("Helvetica", 9), anchor="w", justify="left")
         desc_lbl.pack(fill="x", pady=(4, 10))
-        
+
         btn = tk.Button(inner, text="Launch Tool →", bg=SURFACE_ALT, fg=accent_color, activebackground=accent_color,
                         activeforeground="#ffffff", font=("Helvetica", 9, "bold"), relief="flat", padx=10, pady=4,
                         cursor="hand2", command=command)
@@ -1445,7 +1754,8 @@ class MainDashboard(tk.Frame):
             self.touch_state["anim_id"] = self.after(15, self.smooth_momentum_glide)
 
     def bind_global_touch(self, widget, press_cb, drag_cb, release_cb):
-        if isinstance(widget, tk.Button): return
+        if isinstance(widget, tk.Button):
+            return
         widget.bind("<ButtonPress-1>", press_cb, add="+")
         widget.bind("<B1-Motion>", drag_cb, add="+")
         widget.bind("<ButtonRelease-1>", release_cb, add="+")
@@ -1475,86 +1785,86 @@ class MainDashboard(tk.Frame):
 # ==============================================================================
 class VisionAnalyzerView(tk.Frame):
     """
-    Live IMX708 Camera Module 3 macro inspection view. Uses the controller's
-    unified single-instance Picamera2 stream to avoid hardware locks.
+    Live camera macro inspection view. Reads from the controller's unified
+    camera stream (S21 Ultra Wi-Fi MJPEG stream or Picamera2 CSI fallback).
     """
     def __init__(self, parent, controller):
         super().__init__(parent, bg=BG_DARK)
         self.controller = controller
-        
+
         self.model = None
         self.is_streaming = False
         self.current_frame = None
         self.loop_id = None
         self.last_structured_data = None
-        
+
         header = tk.Frame(self, bg=SURFACE, height=48, highlightbackground=SURFACE_BORDER, highlightthickness=1)
         header.pack(fill="x", side="top")
         header.pack_propagate(False)
-        
+
         back_btn = tk.Button(header, text="← Main Menu", bg=SURFACE_ALT, fg=TEXT_MAIN, font=("Helvetica", 9, "bold"),
                              relief="flat", padx=10, pady=4, cursor="hand2", command=self.exit_to_menu)
         back_btn.pack(side="left", padx=12)
-        
+
         title_box = tk.Frame(header, bg=SURFACE)
         title_box.pack(side="left", padx=8)
         tk.Label(title_box, text="OPTICAL IDENTIFIER", fg=TEXT_MAIN, bg=SURFACE, font=("Helvetica", 11, "bold")).pack(side="left")
-        tk.Label(title_box, text="IMX708 MACRO AI", fg=CYAN_ACCENT, bg=SURFACE, font=("Helvetica", 9, "bold")).pack(side="left", padx=(6, 0))
-        
+        tk.Label(title_box, text="MACRO VISION AI", fg=CYAN_ACCENT, bg=SURFACE, font=("Helvetica", 9, "bold")).pack(side="left", padx=(6, 0))
+
         content = tk.Frame(self, bg=BG_DARK, padx=8, pady=6)
         content.pack(fill="both", expand=True)
         content.grid_columnconfigure(0, weight=1, uniform="half")
         content.grid_columnconfigure(1, weight=1, uniform="half")
         content.grid_rowconfigure(0, weight=1)
-        
+
         # LEFT PANEL: Live Camera Sensor Feed
         cam_card = tk.Frame(content, bg=SURFACE, highlightbackground=SURFACE_BORDER, highlightthickness=1)
         cam_card.grid(row=0, column=0, sticky="nsew", padx=4, pady=2)
-        
+
         cam_bar = tk.Frame(cam_card, bg=SURFACE, height=28)
         cam_bar.pack(fill="x", padx=10, pady=(6, 2))
         tk.Label(cam_bar, text="LIVE SENSOR FEED", fg=TEXT_MUTED, bg=SURFACE, font=("Helvetica", 8, "bold")).pack(side="left")
         self.feed_status = tk.Label(cam_bar, text="● STANDBY", fg=AMBER, bg=SURFACE, font=("Helvetica", 8, "bold"))
         self.feed_status.pack(side="right")
-        
-        self.video_label = tk.Label(cam_card, text="Connecting Camera Module 3...", bg="#060911", fg=TEXT_MUTED, font=("Helvetica", 10))
+
+        self.video_label = tk.Label(cam_card, text="Connecting Camera Feed...", bg="#060911", fg=TEXT_MUTED, font=("Helvetica", 10))
         self.video_label.pack(fill="both", expand=True, padx=6, pady=(2, 6))
-        
+
         # RIGHT PANEL: AI Results Cards + Bottom Action Buttons
         panel_card = tk.Frame(content, bg=SURFACE, highlightbackground=SURFACE_BORDER, highlightthickness=1)
         panel_card.grid(row=0, column=1, sticky="nsew", padx=4, pady=2)
-        
+
         btn_box = tk.Frame(panel_card, bg=SURFACE)
         btn_box.pack(side="bottom", fill="x", padx=10, pady=(4, 8))
-        
+
         self.scan_btn = tk.Button(btn_box, text="✨ Execute AI Analysis", bg=CYAN_ACCENT, fg="#ffffff", activebackground="#0891b2",
                                   activeforeground="#ffffff", font=("Helvetica", 10, "bold"), relief="flat", pady=7,
                                   cursor="hand2", command=self.trigger_analysis)
         self.scan_btn.pack(fill="x", pady=(0, 4))
-        
+
         focus_row = tk.Frame(btn_box, bg=SURFACE)
         focus_row.pack(fill="x")
         focus_row.grid_columnconfigure(0, weight=1)
         focus_row.grid_columnconfigure(1, weight=1)
-        
+
         self.macro_btn = tk.Button(focus_row, text="🔬 Lock Macro (7cm)", bg=SURFACE_ALT, fg=TEXT_MAIN, font=("Helvetica", 8, "bold"),
                                    relief="flat", pady=4, cursor="hand2", command=self.set_macro_focus)
         self.macro_btn.grid(row=0, column=0, sticky="ew", padx=(0, 2))
-        
+
         self.autofocus_btn = tk.Button(focus_row, text="🎯 Trigger AF Sweep", bg=SURFACE_ALT, fg=TEXT_MAIN, font=("Helvetica", 8, "bold"),
                                        relief="flat", pady=4, cursor="hand2", command=self.trigger_autofocus)
         self.autofocus_btn.grid(row=0, column=1, sticky="ew", padx=(2, 0))
 
         scroll_wrap = tk.Frame(panel_card, bg=SURFACE)
         scroll_wrap.pack(side="top", fill="both", expand=True, padx=8, pady=(6, 2))
-        
+
         self.cards_canvas = tk.Canvas(scroll_wrap, bg=SURFACE, highlightthickness=0, yscrollincrement=1)
         self.cards_frame = tk.Frame(self.cards_canvas, bg=SURFACE)
         self.cards_frame.bind("<Configure>", lambda e: self.cards_canvas.configure(scrollregion=self.cards_canvas.bbox("all")))
         self.cards_win = self.cards_canvas.create_window((0, 0), window=self.cards_frame, anchor="nw")
         self.cards_canvas.bind("<Configure>", lambda e: self.cards_canvas.itemconfig(self.cards_win, width=e.width))
         self.cards_canvas.pack(side="left", fill="both", expand=True)
-        
+
         self._bind_canvas_touch_scroll(self.cards_canvas, self.cards_frame)
         self._render_placeholder_cards()
 
@@ -1578,7 +1888,8 @@ class VisionAnalyzerView(tk.Frame):
         def on_release(e):
             state["start_y"] = None
         def bind_recursive(w):
-            if isinstance(w, tk.Button): return
+            if isinstance(w, tk.Button):
+                return
             w.bind("<ButtonPress-1>", on_press)
             w.bind("<B1-Motion>", drag)
             w.bind("<ButtonRelease-1>", on_release)
@@ -1596,12 +1907,14 @@ class VisionAnalyzerView(tk.Frame):
     def _render_placeholder_cards(self):
         self._clear_cards()
         key_loaded = bool(load_gemini_api_key())
+        cam_src = f"Wi-Fi Stream ({self.controller.wifi_cam_url})" if self.controller.wifi_cam_url else "CSI Picamera2 (Set Wi-Fi URL in Preferences)"
         card = tk.Frame(self.cards_frame, bg=SURFACE_ALT, highlightbackground=SURFACE_BORDER, highlightthickness=1, padx=10, pady=10)
         card.pack(fill="x", pady=4)
         tk.Label(card, text="READY FOR OPTICAL SCAN", fg=CYAN_ACCENT, bg=SURFACE_ALT, font=("Helvetica", 8, "bold")).pack(anchor="w")
         tk.Label(card, text="Center component 5–10cm under lens and tap 'Execute AI Analysis' to populate Component, Pinout, and Datasheet cards.",
                  fg=TEXT_MUTED, bg=SURFACE_ALT, font=("Helvetica", 8), wraplength=320, justify="left").pack(anchor="w", pady=(4, 6))
-        
+
+        tk.Label(card, text=f"● Source: {cam_src}", fg=CYAN_ACCENT, bg=SURFACE_ALT, font=("Helvetica", 7, "bold"), wraplength=310, justify="left").pack(anchor="w", pady=(0, 2))
         key_lbl_txt = "● Gemini API Key: Loaded from Pi" if key_loaded else "● Gemini API Key: Missing (Set in Preferences)"
         key_lbl_col = EMERALD if key_loaded else ROSE
         tk.Label(card, text=key_lbl_txt, fg=key_lbl_col, bg=SURFACE_ALT, font=("Helvetica", 7, "bold")).pack(anchor="w")
@@ -1612,10 +1925,9 @@ class VisionAnalyzerView(tk.Frame):
         self.last_structured_data = data
         self.controller.last_vision_data = data
 
-        # 1. COMPONENT IDENTITY CARD
         id_card = tk.Frame(self.cards_frame, bg=SURFACE_ALT, highlightbackground=CYAN_ACCENT, highlightthickness=1, padx=10, pady=8)
         id_card.pack(fill="x", pady=(2, 5))
-        
+
         top_r = tk.Frame(id_card, bg=SURFACE_ALT)
         top_r.pack(fill="x")
         tk.Label(top_r, text="COMPONENT IDENTITY", fg=CYAN_ACCENT, bg=SURFACE_ALT, font=("Helvetica", 7, "bold")).pack(side="left")
@@ -1626,13 +1938,12 @@ class VisionAnalyzerView(tk.Frame):
         tk.Label(id_card, text=comp_title, fg=TEXT_MAIN, bg=SURFACE_ALT, font=("Helvetica", 10, "bold"), wraplength=320, justify="left").pack(anchor="w", pady=(3, 2))
         tk.Label(id_card, text=data.get("function_summary", ""), fg=TEXT_MUTED, bg=SURFACE_ALT, font=("Helvetica", 8), wraplength=320, justify="left").pack(anchor="w")
 
-        # 2. PINOUT CONFIGURATION CARD
         pinouts = data.get("pinouts", [])
         if pinouts:
             pin_card = tk.Frame(self.cards_frame, bg=SURFACE_ALT, highlightbackground=SURFACE_BORDER, highlightthickness=1, padx=10, pady=8)
             pin_card.pack(fill="x", pady=4)
             tk.Label(pin_card, text="PINOUT CONFIGURATION", fg=EMERALD, bg=SURFACE_ALT, font=("Helvetica", 7, "bold")).pack(anchor="w", pady=(0, 4))
-            
+
             for p in pinouts:
                 row = tk.Frame(pin_card, bg="#0b1120", padx=6, pady=3)
                 row.pack(fill="x", pady=2)
@@ -1644,13 +1955,12 @@ class VisionAnalyzerView(tk.Frame):
                 if desc_txt:
                     tk.Label(row, text=desc_txt, fg=TEXT_MUTED, bg="#0b1120", font=("Helvetica", 8), wraplength=310, justify="left", anchor="w").pack(fill="x", pady=(1, 0))
 
-        # 3. KEY ELECTRICAL RATINGS CARD
         specs = data.get("electrical_specs", [])
         if specs:
             spec_card = tk.Frame(self.cards_frame, bg=SURFACE_ALT, highlightbackground=SURFACE_BORDER, highlightthickness=1, padx=8, pady=8)
             spec_card.pack(fill="x", pady=4)
             tk.Label(spec_card, text="ELECTRICAL RATINGS", fg=AMBER, bg=SURFACE_ALT, font=("Helvetica", 7, "bold")).pack(anchor="w", pady=(0, 4))
-            
+
             grid_f = tk.Frame(spec_card, bg=SURFACE_ALT)
             grid_f.pack(fill="x")
             grid_f.grid_columnconfigure(0, weight=1, uniform="spec_col")
@@ -1663,10 +1973,9 @@ class VisionAnalyzerView(tk.Frame):
                 tk.Label(cell, text=sp.get("value", ""), fg=TEXT_MAIN, bg="#0b1120", font=("Consolas", 8, "bold"),
                          wraplength=142, justify="left", anchor="w").pack(fill="x", anchor="w", pady=(1, 0))
 
-        # 4. EMBEDDED TECHNICAL DATASHEET CARD
         ds_card = tk.Frame(self.cards_frame, bg="#060911", highlightbackground=BLUE_ACCENT, highlightthickness=1, padx=10, pady=8)
         ds_card.pack(fill="x", pady=4)
-        
+
         ds_hdr = tk.Frame(ds_card, bg="#060911")
         ds_hdr.pack(fill="x", pady=(0, 4))
         tk.Label(ds_hdr, text="📄 EMBEDDED DATASHEET", fg=BLUE_ACCENT, bg="#060911", font=("Helvetica", 8, "bold")).pack(side="left")
@@ -1761,16 +2070,14 @@ class VisionAnalyzerView(tk.Frame):
     def on_show(self):
         self.is_streaming = True
         self.feed_status.config(text="● CONNECTING...", fg=AMBER)
-        self.video_label.config(image="", text="Starting Camera Module 3...")
+        self.video_label.config(image="", text="Starting Camera Feed...")
         self._render_placeholder_cards()
-        
-        # Initialize unified camera on the main Tkinter loop so libcamera never deadlocks
+
         self.after(60, self._init_and_start_preview)
         if self.model is None and CV_AVAILABLE:
             threading.Thread(target=self._load_yolo_model, daemon=True).start()
 
     def on_hide(self):
-        # Pause the UI frame rendering loop while leaving the unified camera ready
         self.is_streaming = False
         if self.loop_id:
             self.after_cancel(self.loop_id)
@@ -1781,7 +2088,8 @@ class VisionAnalyzerView(tk.Frame):
             return
         ok, err = self.controller.ensure_camera_started()
         if ok:
-            self.feed_status.config(text="● LIVE 720p", fg=EMERALD)
+            mode_lbl = "● LIVE WI-FI" if self.controller.cam_mode == "WIFI" else "● LIVE 720p"
+            self.feed_status.config(text=mode_lbl, fg=EMERALD)
             self._render_loop()
         else:
             self.controller.set_status_led("error")
@@ -1796,19 +2104,20 @@ class VisionAnalyzerView(tk.Frame):
             pass
 
     def _render_loop(self):
-        """Updates the Tkinter video preview label at ~25 FPS from the unified camera."""
         if not self.is_streaming:
             return
         frame, err = self.controller.grab_camera_frame()
         if frame is not None:
             self.current_frame = frame
+            mode_lbl = "● LIVE WI-FI" if self.controller.cam_mode == "WIFI" else "● LIVE 720p"
+            self.feed_status.config(text=mode_lbl, fg=EMERALD)
             img = Image.fromarray(frame).resize((350, 260), Image.Resampling.BILINEAR)
             img_tk = ImageTk.PhotoImage(image=img)
             self.video_label.img_tk = img_tk
             self.video_label.configure(image=img_tk, text="")
         elif err:
-            self.feed_status.config(text="● FRAME ERROR", fg=ROSE)
-            self.video_label.configure(image="", text=f"Capture Error:\n{str(err)[:120]}")
+            self.feed_status.config(text="● WAITING FOR STREAM", fg=AMBER if self.controller.cam_mode == "WIFI" else ROSE)
+            self.video_label.configure(image="", text=f"Stream Status:\n{str(err)[:120]}")
 
         if self.is_streaming:
             self.loop_id = self.after(40, self._render_loop)
@@ -1833,7 +2142,7 @@ class VisionAnalyzerView(tk.Frame):
 
         self.controller.set_status_led("busy")
         self.scan_btn.config(state="disabled", text="✨ Extracting Cards & Datasheet...")
-        
+
         self._clear_cards()
         loading_card = tk.Frame(self.cards_frame, bg=SURFACE_ALT, padx=10, pady=12)
         loading_card.pack(fill="x", pady=6)
@@ -1851,7 +2160,7 @@ class VisionAnalyzerView(tk.Frame):
         try:
             from google import genai
             from google.genai import types
-            
+
             pil_img = Image.fromarray(frame_rgb)
             pil_img.thumbnail((1024, 1024), Image.Resampling.BILINEAR)
             img_byte_arr = io.BytesIO()
@@ -1971,60 +2280,160 @@ class VisionAnalyzerView(tk.Frame):
 
 
 # ==============================================================================
-# 9. CARD-BASED TRANSISTOR CHECKER VIEW (3-PIN ZIF SOCKET ANALYZER)
+# 9. CARD-BASED TRANSISTOR CHECKER VIEW + TROUBLESHOOT MATRIX
 # ==============================================================================
 class TransistorCheckerView(tk.Frame):
     def __init__(self, parent, controller):
         super().__init__(parent, bg=BG_DARK)
         self.controller = controller
-        
+        self.troubleshoot_enabled = False
+        self.last_raw_result = None
+
         header = tk.Frame(self, bg=SURFACE, height=48, highlightbackground=SURFACE_BORDER, highlightthickness=1)
         header.pack(fill="x", side="top")
         header.pack_propagate(False)
-        
+
         tk.Button(header, text="← Main Menu", bg=SURFACE_ALT, fg=TEXT_MAIN, font=("Helvetica", 9, "bold"),
                   relief="flat", padx=10, pady=4, cursor="hand2", command=lambda: controller.show_frame("MainDashboard")).pack(side="left", padx=12)
         tk.Label(header, text="TRANSISTOR CHECKER", fg=TEXT_MAIN, bg=SURFACE, font=("Helvetica", 11, "bold")).pack(side="left")
         tk.Label(header, text="TRI-CHANNEL BJT SWEEP", fg=BLUE_ACCENT, bg=SURFACE, font=("Helvetica", 9, "bold")).pack(side="left", padx=(8, 0))
-        
+
+        self.troubleshoot_btn = tk.Button(
+            header,
+            text="🛠 Troubleshoot: OFF",
+            bg=SURFACE_ALT,
+            fg=AMBER,
+            font=("Helvetica", 9, "bold"),
+            relief="flat",
+            padx=10,
+            pady=4,
+            cursor="hand2",
+            command=self.toggle_troubleshoot_mode,
+        )
+        self.troubleshoot_btn.pack(side="right", padx=12)
+
         body = tk.Frame(self, bg=BG_DARK)
-        body.pack(fill="both", expand=True, padx=16, pady=12)
-        
+        body.pack(fill="both", expand=True, padx=16, pady=10)
+
         btn_row = tk.Frame(body, bg=BG_DARK)
-        btn_row.pack(side="bottom", fill="x", pady=(8, 0))
-        
+        btn_row.pack(side="bottom", fill="x", pady=(6, 0))
+
         self.test_btn = tk.Button(btn_row, text="⚡ Run Component Sweep", bg=BLUE_ACCENT, fg="#ffffff",
                                   activebackground="#2563eb", activeforeground="#ffffff",
-                                  font=("Helvetica", 10, "bold"), relief="flat", pady=9,
+                                  font=("Helvetica", 10, "bold"), relief="flat", pady=8,
                                   cursor="hand2", command=self.execute_transistor_test)
         self.test_btn.pack(fill="x")
 
         self.cards_container = tk.Frame(body, bg=BG_DARK)
         self.cards_container.pack(side="top", fill="both", expand=True)
-        
+
         self._render_standby_cards()
+
+    def toggle_troubleshoot_mode(self):
+        self.troubleshoot_enabled = not self.troubleshoot_enabled
+        if self.troubleshoot_enabled:
+            self.troubleshoot_btn.config(text="🛠 Troubleshoot: ON", bg=AMBER, fg="#090d16")
+        else:
+            self.troubleshoot_btn.config(text="🛠 Troubleshoot: OFF", bg=SURFACE_ALT, fg=AMBER)
+
+        if self.last_raw_result:
+            self._render_result_cards(self.last_raw_result)
+        else:
+            self._render_standby_cards()
 
     def _clear_cards(self):
         for w in self.cards_container.winfo_children():
             w.destroy()
 
+    def _render_troubleshoot_panel(self):
+        """Renders raw 6-pair ADS1115 voltages, diagnosis notes, and manual mux drive buttons."""
+        diag = self.controller.last_transistor_diag or {}
+        pairs = diag.get("pairs", {})
+        raw_counts = diag.get("raw_counts", {})
+        notes = diag.get("classification_notes", [])
+
+        panel = tk.Frame(self.cards_container, bg="#060911", highlightbackground=AMBER, highlightthickness=1, padx=10, pady=8)
+        panel.pack(fill="both", expand=True, pady=(0, 4))
+
+        top_bar = tk.Frame(panel, bg="#060911")
+        top_bar.pack(fill="x", pady=(0, 4))
+        tk.Label(top_bar, text="🛠 RAW MUX MATRIX & MANUAL PROBE (MUX1=GPIO 4,5,6 | MUX2=GPIO 7,8,9)",
+                 fg=AMBER, bg="#060911", font=("Helvetica", 8, "bold")).pack(side="left")
+
+        self.manual_probe_lbl = tk.Label(top_bar, text="Tap any pair to lock & measure", fg=CYAN_ACCENT, bg="#060911", font=("Consolas", 8, "bold"))
+        self.manual_probe_lbl.pack(side="right")
+
+        grid_f = tk.Frame(panel, bg="#060911")
+        grid_f.pack(fill="x", pady=(2, 4))
+        pair_order = [(0, 1), (0, 2), (1, 0), (1, 2), (2, 0), (2, 1)]
+        for idx, (a, c) in enumerate(pair_order):
+            grid_f.grid_columnconfigure(idx, weight=1, uniform="m_col")
+            key = f"{a}->{c}"
+            v_val = pairs.get(key)
+            raw_val = raw_counts.get(key, "--")
+            v_txt = f"{v_val:.3f}V" if isinstance(v_val, (int, float)) else "--"
+            is_cond = isinstance(v_val, (int, float)) and (0.25 < v_val < 2.45)
+            val_col = EMERALD if is_cond else TEXT_MAIN
+
+            cell = tk.Frame(grid_f, bg=SURFACE, highlightbackground=EMERALD if is_cond else SURFACE_BORDER, highlightthickness=1, padx=4, pady=4)
+            cell.grid(row=0, column=idx, padx=2, sticky="nsew")
+
+            tk.Label(cell, text=f"A:{a} → K:{c}", fg=TEXT_MUTED, bg=SURFACE, font=("Consolas", 7, "bold")).pack()
+            tk.Label(cell, text=v_txt, fg=val_col, bg=SURFACE, font=("Consolas", 9, "bold")).pack()
+            tk.Label(cell, text=f"raw:{raw_val}", fg=TEXT_MUTED, bg=SURFACE, font=("Consolas", 7)).pack()
+            tk.Button(
+                cell,
+                text="Lock",
+                bg=SURFACE_ALT,
+                fg=CYAN_ACCENT,
+                font=("Helvetica", 7, "bold"),
+                relief="flat",
+                pady=1,
+                cursor="hand2",
+                command=lambda an=a, ca=c: self._manual_lock_pair(an, ca),
+            ).pack(fill="x", pady=(2, 0))
+
+        note_text = "\n".join(notes[-4:]) if notes else "Run a sweep or tap 'Lock' on a pair to inspect live ADS1115 readings."
+        tk.Label(panel, text=note_text, fg="#e2e8f0", bg="#060911", font=("Consolas", 8), justify="left", anchor="w", wraplength=730).pack(fill="x")
+
+    def _manual_lock_pair(self, anode_pin, cathode_pin):
+        self.manual_probe_lbl.config(text=f"Forcing {anode_pin}->{cathode_pin}...", fg=AMBER)
+
+        def worker():
+            res = self.controller.drive_manual_mux_pair(anode_pin, cathode_pin)
+            def done():
+                if res.get("ok"):
+                    self.manual_probe_lbl.config(
+                        text=f"LOCKED {anode_pin}->{cathode_pin}: {res['voltage']:.4f}V (raw={res['raw']})",
+                        fg=EMERALD,
+                    )
+                else:
+                    self.manual_probe_lbl.config(text=f"ERR: {res.get('error', 'fail')}", fg=ROSE)
+            self.after(0, done)
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def _render_standby_cards(self):
         self._clear_cards()
-        
-        id_card = tk.Frame(self.cards_container, bg=SURFACE, highlightbackground=SURFACE_BORDER, highlightthickness=1, padx=14, pady=12)
-        id_card.pack(fill="x", pady=(0, 8))
-        
+
+        id_card = tk.Frame(self.cards_container, bg=SURFACE, highlightbackground=SURFACE_BORDER, highlightthickness=1, padx=14, pady=10)
+        id_card.pack(fill="x", pady=(0, 6))
+
         top = tk.Frame(id_card, bg=SURFACE)
         top.pack(fill="x")
         tk.Label(top, text="DEVICE CLASSIFICATION", fg=TEXT_MUTED, bg=SURFACE, font=("Helvetica", 8, "bold")).pack(side="left")
         tk.Label(top, text="STANDBY", fg=CYAN_ACCENT, bg=SURFACE_ALT, font=("Helvetica", 8, "bold"), padx=8, pady=2).pack(side="right")
-        
-        tk.Label(id_card, text="Ready for BJT Junction Sweep", fg=TEXT_MAIN, bg=SURFACE, font=("Helvetica", 13, "bold")).pack(anchor="w", pady=(4, 2))
+
+        tk.Label(id_card, text="Ready for BJT Junction Sweep", fg=TEXT_MAIN, bg=SURFACE, font=("Helvetica", 12, "bold")).pack(anchor="w", pady=(3, 1))
         tk.Label(id_card, text="Seat NPN or PNP transistor leads into ZIF Socket Pins 0, 1, and 2, then tap 'Run Component Sweep'.",
-                 fg=TEXT_MUTED, bg=SURFACE, font=("Helvetica", 9), wraplength=720, justify="left").pack(anchor="w")
+                 fg=TEXT_MUTED, bg=SURFACE, font=("Helvetica", 8), wraplength=720, justify="left").pack(anchor="w")
+
+        if self.troubleshoot_enabled:
+            self._render_troubleshoot_panel()
+            return
 
         pin_grid = tk.Frame(self.cards_container, bg=BG_DARK)
-        pin_grid.pack(fill="both", expand=True, pady=(0, 8))
+        pin_grid.pack(fill="both", expand=True, pady=(0, 6))
         for idx in range(3):
             pin_grid.grid_columnconfigure(idx, weight=1, uniform="zif_col")
             pin_grid.grid_rowconfigure(0, weight=1)
@@ -2035,12 +2444,13 @@ class TransistorCheckerView(tk.Frame):
             tk.Label(p_card, text="Awaiting sweep", fg=TEXT_MUTED, bg=SURFACE, font=("Helvetica", 8)).pack(anchor="w")
 
     def _render_result_cards(self, raw_result):
+        self.last_raw_result = raw_result
         self._clear_cards()
-        
+
         passed = raw_result.startswith("PASSED:")
         is_empty = raw_result.startswith("EMPTY:")
         is_fault = raw_result.startswith("FAULT:")
-        
+
         badge_text = "PASSED" if passed else ("EMPTY" if is_empty else ("SHORT FAULT" if is_fault else "UNRECOGNIZED"))
         badge_color = EMERALD if passed else (AMBER if is_empty else ROSE)
         border_color = EMERALD if passed else (AMBER if is_empty else ROSE)
@@ -2070,20 +2480,24 @@ class TransistorCheckerView(tk.Frame):
                 bjt_type = parts[0].strip().title()
                 subtitle = parts[1].strip()
 
-        id_card = tk.Frame(self.cards_container, bg=SURFACE, highlightbackground=border_color, highlightthickness=1, padx=14, pady=10)
-        id_card.pack(fill="x", pady=(0, 8))
-        
+        id_card = tk.Frame(self.cards_container, bg=SURFACE, highlightbackground=border_color, highlightthickness=1, padx=14, pady=8)
+        id_card.pack(fill="x", pady=(0, 6))
+
         top = tk.Frame(id_card, bg=SURFACE)
         top.pack(fill="x")
         tk.Label(top, text="DEVICE CLASSIFICATION", fg=TEXT_MUTED, bg=SURFACE, font=("Helvetica", 8, "bold")).pack(side="left")
         tk.Label(top, text=badge_text, fg="#ffffff", bg=badge_color, font=("Helvetica", 8, "bold"), padx=8, pady=2).pack(side="right")
-        
-        tk.Label(id_card, text=bjt_type, fg=TEXT_MAIN, bg=SURFACE, font=("Helvetica", 13, "bold")).pack(anchor="w", pady=(3, 1))
+
+        tk.Label(id_card, text=bjt_type, fg=TEXT_MAIN, bg=SURFACE, font=("Helvetica", 12, "bold")).pack(anchor="w", pady=(2, 1))
         tk.Label(id_card, text=subtitle, fg=TEXT_MUTED, bg=SURFACE, font=("Helvetica", 8), wraplength=720, justify="left").pack(anchor="w")
 
+        if self.troubleshoot_enabled:
+            self._render_troubleshoot_panel()
+            return
+
         pin_grid = tk.Frame(self.cards_container, bg=BG_DARK)
-        pin_grid.pack(fill="both", expand=True, pady=(0, 8))
-        
+        pin_grid.pack(fill="both", expand=True, pady=(0, 6))
+
         role_colors = {
             "BASE (B)": CYAN_ACCENT,
             "COLLECTOR (C)": EMERALD,
@@ -2096,24 +2510,24 @@ class TransistorCheckerView(tk.Frame):
             pin_grid.grid_rowconfigure(0, weight=1)
             role_title, role_desc = pin_roles[idx]
             accent = role_colors.get(role_title, TEXT_MUTED)
-            
+
             p_card = tk.Frame(pin_grid, bg=SURFACE, highlightbackground=accent if passed else SURFACE_BORDER, highlightthickness=1, padx=12, pady=10)
             p_card.grid(row=0, column=idx, padx=(0 if idx == 0 else 4, 0 if idx == 2 else 4), sticky="nsew")
-            
+
             tk.Label(p_card, text=f"ZIF PIN {idx}", fg=TEXT_MUTED, bg=SURFACE, font=("Consolas", 8, "bold")).pack(anchor="w")
             tk.Label(p_card, text=role_title, fg=accent, bg=SURFACE, font=("Helvetica", 11, "bold")).pack(anchor="w", pady=(4, 2))
             tk.Label(p_card, text=role_desc, fg=TEXT_MUTED, bg=SURFACE, font=("Helvetica", 8)).pack(anchor="w")
 
         gain_card = tk.Frame(self.cards_container, bg=SURFACE, highlightbackground=SURFACE_BORDER, highlightthickness=1, padx=14, pady=8)
         gain_card.pack(fill="x")
-        
+
         tk.Label(gain_card, text="ESTIMATED DC GAIN (hFE)", fg=TEXT_MUTED, bg=SURFACE, font=("Helvetica", 8, "bold")).pack(side="left")
         tk.Label(gain_card, text=hfe_display, fg=CYAN_ACCENT if passed else TEXT_MUTED, bg=SURFACE, font=("Consolas", 11, "bold")).pack(side="right")
 
     def execute_transistor_test(self):
         self.controller.set_status_led("busy")
         self.test_btn.config(state="disabled", text="⚡ Sweeping ZIF Channels...")
-        
+
         self._clear_cards()
         scan_card = tk.Frame(self.cards_container, bg=SURFACE, highlightbackground=CYAN_ACCENT, highlightthickness=1, padx=14, pady=14)
         scan_card.pack(fill="x", pady=6)
@@ -2140,18 +2554,18 @@ class LedBlinkerManagerView(tk.Frame):
         super().__init__(parent, bg=BG_DARK)
         self.controller = controller
         self.blinking_active = {21: False, 25: False}
-        
+
         header = tk.Frame(self, bg=SURFACE, height=48, highlightbackground=SURFACE_BORDER, highlightthickness=1)
         header.pack(fill="x", side="top")
         header.pack_propagate(False)
-        
+
         tk.Button(header, text="← Main Menu", bg=SURFACE_ALT, fg=TEXT_MAIN, font=("Helvetica", 9, "bold"),
                   relief="flat", padx=10, pady=4, cursor="hand2", command=lambda: controller.show_frame("MainDashboard")).pack(side="left", padx=12)
         tk.Label(header, text="GPIO SIGNAL TESTER", fg=TEXT_MAIN, bg=SURFACE, font=("Helvetica", 11, "bold")).pack(side="left")
-        
+
         body = tk.Frame(self, bg=BG_DARK)
         body.pack(fill="both", expand=True, padx=16, pady=12)
-        
+
         self.create_led_card(body, "LINE 1 (GPIO 21)", 21, 0)
         self.create_led_card(body, "LINE 2 (GPIO 25)", 25, 1)
 
@@ -2160,13 +2574,13 @@ class LedBlinkerManagerView(tk.Frame):
         card.grid(row=0, column=col, padx=8, pady=8, sticky="nsew")
         parent.grid_columnconfigure(col, weight=1)
         parent.grid_rowconfigure(0, weight=1)
-        
+
         tk.Label(card, text=title, fg=TEXT_MAIN, bg=SURFACE, font=("Helvetica", 11, "bold")).pack(anchor="w")
-        
+
         status_lbl = tk.Label(card, text="● OFF", fg=TEXT_MUTED, bg=SURFACE, font=("Helvetica", 9, "bold"))
         status_lbl.pack(anchor="w", pady=(2, 12))
         card.status_lbl = status_lbl
-        
+
         tk.Button(card, text="Power ON", bg=EMERALD, fg="#ffffff", font=("Helvetica", 9, "bold"),
                   relief="flat", width=14, pady=5, cursor="hand2", command=lambda: self.turn_on(pin, card)).pack(anchor="w", pady=3)
         tk.Button(card, text="Power OFF", bg=ROSE, fg="#ffffff", font=("Helvetica", 9, "bold"),
@@ -2216,33 +2630,56 @@ class SettingsView(tk.Frame):
     def __init__(self, parent, controller):
         super().__init__(parent, bg=BG_DARK)
         self.controller = controller
-        
+
         header = tk.Frame(self, bg=SURFACE, height=48, highlightbackground=SURFACE_BORDER, highlightthickness=1)
         header.pack(fill="x", side="top")
         header.pack_propagate(False)
-        
+
         tk.Button(header, text="← Main Menu", bg=SURFACE_ALT, fg=TEXT_MAIN, font=("Helvetica", 9, "bold"),
                   relief="flat", padx=10, pady=4, cursor="hand2", command=lambda: controller.show_frame("MainDashboard")).pack(side="left", padx=12)
         tk.Label(header, text="SYSTEM SETTINGS", fg=TEXT_MAIN, bg=SURFACE, font=("Helvetica", 11, "bold")).pack(side="left")
-        
+
         body = tk.Frame(self, bg=BG_DARK)
-        body.pack(fill="both", expand=True, padx=20, pady=12)
-        
-        net_card = tk.Frame(body, bg=SURFACE, highlightbackground=SURFACE_BORDER, highlightthickness=1, padx=14, pady=10)
-        net_card.pack(fill="x", pady=4)
-        
+        body.pack(fill="both", expand=True, padx=20, pady=8)
+
+        # Wi-Fi & Network Card
+        net_card = tk.Frame(body, bg=SURFACE, highlightbackground=SURFACE_BORDER, highlightthickness=1, padx=14, pady=8)
+        net_card.pack(fill="x", pady=3)
+
         net_top = tk.Frame(net_card, bg=SURFACE)
         net_top.pack(fill="x")
         tk.Label(net_top, text="WI-FI & NETWORK ADAPTER", fg=TEXT_MUTED, bg=SURFACE, font=("Helvetica", 8, "bold")).pack(side="left")
         tk.Button(net_top, text="📶 Configure Wi-Fi →", bg=CYAN_ACCENT, fg="#ffffff", font=("Helvetica", 8, "bold"),
-                  relief="flat", padx=10, pady=3, cursor="hand2", command=lambda: controller.show_frame("WifiManagerView")).pack(side="right")
+                  relief="flat", padx=10, pady=2, cursor="hand2", command=lambda: controller.show_frame("WifiManagerView")).pack(side="right")
 
-        self.net_info_lbl = tk.Label(net_card, text="Checking interface...", fg=CYAN_ACCENT, bg=SURFACE, font=("Helvetica", 10, "bold"))
-        self.net_info_lbl.pack(anchor="w", pady=(4, 0))
+        self.net_info_lbl = tk.Label(net_card, text="Checking interface...", fg=CYAN_ACCENT, bg=SURFACE, font=("Helvetica", 9, "bold"))
+        self.net_info_lbl.pack(anchor="w", pady=(3, 0))
 
-        api_card = tk.Frame(body, bg=SURFACE, highlightbackground=SURFACE_BORDER, highlightthickness=1, padx=14, pady=10)
-        api_card.pack(fill="x", pady=4)
-        
+        # Wi-Fi Camera Stream (S21 Ultra IP Webcam) Card
+        cam_card = tk.Frame(body, bg=SURFACE, highlightbackground=SURFACE_BORDER, highlightthickness=1, padx=14, pady=8)
+        cam_card.pack(fill="x", pady=3)
+
+        cam_top = tk.Frame(cam_card, bg=SURFACE)
+        cam_top.pack(fill="x")
+        tk.Label(cam_top, text="WI-FI CAMERA STREAM (GALAXY S21 ULTRA IP WEBCAM)", fg=TEXT_MUTED, bg=SURFACE, font=("Helvetica", 8, "bold")).pack(side="left")
+        tk.Button(cam_top, text="Use CSI Fallback", bg=SURFACE_ALT, fg=TEXT_MAIN, font=("Helvetica", 7, "bold"),
+                  relief="flat", padx=8, pady=2, cursor="hand2", command=self.clear_wifi_cam).pack(side="right")
+
+        cam_row = tk.Frame(cam_card, bg=SURFACE)
+        cam_row.pack(fill="x", pady=(4, 0))
+
+        self.wifi_cam_var = tk.StringVar(value=self.controller.wifi_cam_url)
+        self.wifi_cam_entry = tk.Entry(cam_row, textvariable=self.wifi_cam_var, bg=SURFACE_ALT, fg=TEXT_MAIN,
+                                       insertbackground=CYAN_ACCENT, font=("Consolas", 9), relief="flat", bd=5)
+        self.wifi_cam_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
+
+        tk.Button(cam_row, text="Save Stream URL", bg=EMERALD, fg="#ffffff", font=("Helvetica", 8, "bold"),
+                  relief="flat", padx=10, pady=4, cursor="hand2", command=self.save_wifi_cam).pack(side="right")
+
+        # Gemini API Key Card
+        api_card = tk.Frame(body, bg=SURFACE, highlightbackground=SURFACE_BORDER, highlightthickness=1, padx=14, pady=8)
+        api_card.pack(fill="x", pady=3)
+
         api_top = tk.Frame(api_card, bg=SURFACE)
         api_top.pack(fill="x")
         tk.Label(api_top, text="GEMINI CLOUD VISION KEY", fg=TEXT_MUTED, bg=SURFACE, font=("Helvetica", 8, "bold")).pack(side="left")
@@ -2250,24 +2687,39 @@ class SettingsView(tk.Frame):
                   relief="flat", padx=8, pady=2, cursor="hand2", command=self.refresh_api_key_status).pack(side="right")
 
         self.api_status_lbl = tk.Label(api_card, text="Checking key...", fg=EMERALD, bg=SURFACE, font=("Helvetica", 9, "bold"))
-        self.api_status_lbl.pack(anchor="w", pady=(4, 0))
+        self.api_status_lbl.pack(anchor="w", pady=(3, 0))
 
-        update_card = tk.Frame(body, bg=SURFACE, highlightbackground=SURFACE_BORDER, highlightthickness=1, padx=14, pady=10)
-        update_card.pack(fill="x", pady=4)
-        
-        tk.Label(update_card, text="OTA SOFTWARE REVISION", fg=TEXT_MUTED, bg=SURFACE, font=("Helvetica", 8, "bold")).pack(anchor="w")
-        tk.Label(update_card, text="SmartPin Suite OS v2.0.2 (Unified Single-Instance Camera)", fg=TEXT_MAIN, bg=SURFACE, font=("Helvetica", 10, "bold")).pack(anchor="w", pady=(3, 6))
-        
+        # OTA Card
+        update_card = tk.Frame(body, bg=SURFACE, highlightbackground=SURFACE_BORDER, highlightthickness=1, padx=14, pady=8)
+        update_card.pack(fill="x", pady=3)
+
+        upd_top = tk.Frame(update_card, bg=SURFACE)
+        upd_top.pack(fill="x")
+        tk.Label(upd_top, text="SmartPin Suite OS v2.1.0 (Wi-Fi Stream + Mux Troubleshooter)", fg=TEXT_MAIN, bg=SURFACE, font=("Helvetica", 9, "bold")).pack(side="left")
+        tk.Button(upd_top, text="Check GitHub", bg=SURFACE_ALT, fg=TEXT_MAIN, font=("Helvetica", 8, "bold"),
+                  relief="flat", padx=8, pady=2, cursor="hand2", command=self.trigger_software_update).pack(side="right")
+
         self.update_status_lbl = tk.Label(update_card, text="Ready for sync", fg=EMERALD, bg=SURFACE, font=("Helvetica", 8, "bold"))
-        self.update_status_lbl.pack(anchor="w", pady=(0, 4))
-        
-        tk.Button(update_card, text="Check GitHub Releases", bg=SURFACE_ALT, fg=TEXT_MAIN, font=("Helvetica", 9, "bold"),
-                  relief="flat", padx=10, pady=4, cursor="hand2", command=self.trigger_software_update).pack(anchor="w")
+        self.update_status_lbl.pack(anchor="w", pady=(2, 0))
 
     def on_show(self):
         host, ip, ssid = self.controller.get_system_network_info()
         self.net_info_lbl.config(text=f"SSID: {ssid}  •  IP: {ip}  •  Host: {host}")
+        self.wifi_cam_var.set(self.controller.wifi_cam_url)
         self.refresh_api_key_status()
+
+    def save_wifi_cam(self):
+        url = self.wifi_cam_var.get().strip()
+        if url and not url.startswith("http"):
+            url = f"http://{url}"
+            self.wifi_cam_var.set(url)
+        self.controller.set_wifi_camera_url(url)
+        messagebox.showinfo("Camera Source Updated", f"Wi-Fi camera stream set to:\n{url or 'Disabled (CSI Picamera2)'}")
+
+    def clear_wifi_cam(self):
+        self.wifi_cam_var.set("")
+        self.controller.set_wifi_camera_url("")
+        messagebox.showinfo("Camera Source Updated", "Switched back to CSI Picamera2 fallback.")
 
     def refresh_api_key_status(self):
         key = load_gemini_api_key()
@@ -2286,7 +2738,7 @@ class SettingsView(tk.Frame):
                 subprocess.run(["git", "-C", repo_dir, "fetch", "origin"], check=True, capture_output=True)
                 local = subprocess.check_output(["git", "-C", repo_dir, "rev-parse", "HEAD"]).decode().strip()
                 remote = subprocess.check_output(["git", "-C", repo_dir, "rev-parse", "origin/main"]).decode().strip()
-                
+
                 if local != remote:
                     subprocess.run(["git", "-C", repo_dir, "reset", "--hard", "origin/main"], check=True, capture_output=True)
                     self.after(0, lambda: self.controller.set_status_led("success"))
@@ -2305,31 +2757,31 @@ class WifiManagerView(tk.Frame):
     def __init__(self, parent, controller):
         super().__init__(parent, bg=BG_DARK)
         self.controller = controller
-        
+
         header = tk.Frame(self, bg=SURFACE, height=48, highlightbackground=SURFACE_BORDER, highlightthickness=1)
         header.pack(fill="x", side="top")
         header.pack_propagate(False)
-        
+
         tk.Button(header, text="← Settings", bg=SURFACE_ALT, fg=TEXT_MAIN, font=("Helvetica", 9, "bold"),
                   relief="flat", padx=10, pady=4, cursor="hand2", command=lambda: controller.show_frame("SettingsView")).pack(side="left", padx=12)
         tk.Label(header, text="WI-FI MANAGER", fg=TEXT_MAIN, bg=SURFACE, font=("Helvetica", 11, "bold")).pack(side="left", padx=6)
-        
+
         self.scan_btn = tk.Button(header, text="↻ Scan Networks", bg=CYAN_ACCENT, fg="#ffffff", font=("Helvetica", 9, "bold"),
                                   relief="flat", padx=10, pady=4, cursor="hand2", command=self.scan_networks)
         self.scan_btn.pack(side="right", padx=12)
 
         banner = tk.Frame(self, bg=SURFACE, highlightbackground=SURFACE_BORDER, highlightthickness=1, padx=14, pady=8)
         banner.pack(fill="x", padx=12, pady=(8, 4))
-        
+
         self.conn_status_lbl = tk.Label(banner, text="Checking wlan0 status...", fg=EMERALD, bg=SURFACE, font=("Helvetica", 9, "bold"))
         self.conn_status_lbl.pack(side="left")
-        
+
         self.ip_badge = tk.Label(banner, text="IP: --", fg=CYAN_ACCENT, bg=SURFACE_ALT, font=("Consolas", 8, "bold"), padx=8, pady=2)
         self.ip_badge.pack(side="right")
 
         list_wrap = tk.Frame(self, bg=BG_DARK)
         list_wrap.pack(fill="both", expand=True, padx=12, pady=4)
-        
+
         self.net_canvas = tk.Canvas(list_wrap, bg=BG_DARK, highlightthickness=0, yscrollincrement=1)
         self.net_list_frame = tk.Frame(self.net_canvas, bg=BG_DARK)
         self.net_list_frame.bind("<Configure>", lambda e: self.net_canvas.configure(scrollregion=self.net_canvas.bbox("all")))
@@ -2358,7 +2810,8 @@ class WifiManagerView(tk.Frame):
         def release(e):
             st["start_y"] = None
         def bind_all(w):
-            if isinstance(w, tk.Button): return
+            if isinstance(w, tk.Button):
+                return
             w.bind("<ButtonPress-1>", press)
             w.bind("<B1-Motion>", drag)
             w.bind("<ButtonRelease-1>", release)
@@ -2423,7 +2876,7 @@ class WifiManagerView(tk.Frame):
 
             left = tk.Frame(card, bg=SURFACE)
             left.pack(side="left", fill="x", expand=True)
-            
+
             title_txt = f"{ssid}  (Connected)" if in_use else ssid
             tk.Label(left, text=title_txt, fg=EMERALD if in_use else TEXT_MAIN, bg=SURFACE, font=("Helvetica", 10, "bold")).pack(anchor="w")
             tk.Label(left, text=f"Signal: {signal}%  •  Security: {sec}", fg=TEXT_MUTED, bg=SURFACE, font=("Helvetica", 8)).pack(anchor="w")
@@ -2453,7 +2906,7 @@ class WifiManagerView(tk.Frame):
 
         entry_box = tk.Frame(modal, bg=BG_DARK, padx=16, pady=8)
         entry_box.pack(fill="x")
-        
+
         pw_var = tk.StringVar()
         pw_entry = tk.Entry(entry_box, textvariable=pw_var, bg=SURFACE_ALT, fg=TEXT_MAIN, insertbackground=CYAN_ACCENT,
                             font=("Consolas", 12), relief="flat", bd=6)
@@ -2540,4 +2993,3 @@ class WifiManagerView(tk.Frame):
 if __name__ == "__main__":
     app = SmartPinMasterApp()
     app.mainloop()
-
